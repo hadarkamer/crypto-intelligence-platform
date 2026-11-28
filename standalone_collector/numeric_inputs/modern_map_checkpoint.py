@@ -64,13 +64,25 @@ def _numeric_price_receipt(step):
         item={'status':refinement['status']}
         if 'partial' in refinement:
             item['partial']=refinement['partial']
-        if refinement.get('reason') in ('tag_border_in_word_box','tag_word_missing','tag_words_split'):
+        if refinement.get('reason') in ('tag_border_in_word_box','tag_word_missing','tag_words_split','tag_rim_artifacts'):
             item['reason']=refinement['reason']
         if type(refinement.get('cache_hit')) is bool:
             item['cache_hit']=refinement['cache_hit']
         if price(refinement.get('text')) and type(refinement.get('confidence')) in (float,int) and 0<=refinement['confidence']<=100:
             item.update(text=refinement['text'],confidence=refinement['confidence'])
         receipt['tag_refinement']=item
+    if isinstance(step.get('tag_rim_artifacts'),list):
+        receipt['tag_rim_artifacts'] = [
+            {k:item[k] for k in ('text','x','y','reason')} for item in step['tag_rim_artifacts'][:16]
+            if isinstance(item,dict) and price(item.get('text')) and coordinate(item.get('x'))
+            and coordinate(item.get('y')) and item.get('reason') in ('rounded_badge_corner','occluded_tick_at_rim')]
+    proof = step.get('rounded_reference_proof')
+    if (isinstance(proof,dict) and type(proof.get('source_rows')) is int and 2<=proof['source_rows']<=1600
+            and isinstance(proof.get('interval'),list) and len(proof['interval'])==2
+            and all(price(v) for v in proof['interval'])
+            and isinstance(proof.get('line_rows'),list) and 1<=len(proof['line_rows'])<=5
+            and all(type(y) is int and 0<=y<=32768 for y in proof['line_rows'])):
+        receipt['rounded_reference_proof'] = {k:proof[k] for k in ('source_rows','interval','line_rows')}
     if isinstance(step.get('reference_candidates'),list):
         receipt['reference_candidates']=[value for value in step['reference_candidates'][:1600] if price(value)]
     if type(step.get('ocr_cache_hit')) is bool:
@@ -181,7 +193,11 @@ def _observation_receipts(stages):
                     motion[key] = step[key]
             if isinstance(step.get('column_time'), str) and re.fullmatch(iso_utc,step['column_time']):
                 motion['column_time'] = step['column_time']
-            for key in ('captures','ocr_calls','ocr_elapsed_ms','elapsed_ms'):
+            for key in ('off_source','last_step','stationary_tag_proof'):
+                if isinstance(step.get(key), str) and re.fullmatch('[a-z][a-z0-9_]{0,40}', step[key]):
+                    motion[key]=step[key]
+            for key in ('captures','ocr_calls','ocr_elapsed_ms','elapsed_ms','screenshots','screenshot_ms',
+                        'pointer_wait_ms','acquire_ms','decode_ms','decode_reserve_ms'):
                 if type(step.get(key)) in (int,float) and 0 <= step[key] <= 3600000:
                     motion[key] = step[key]
             for key in ('reference','cursor_values'):
@@ -289,6 +305,7 @@ def retain_motion_evidence(image_path, frames):
                         and all(type(mark.get(k)) in (int, float) and 0 <= mark[k] <= 8192 for k in ('x','y'))):
                     marks.append({k:mark[k] for k in ('text','x','y')})
             prepared.append((pixels, dict(state=state, phase=phase, column_time=stamp,
+                origin='existing_phase_capture' if frame.get('origin')=='existing_phase_capture' else 'native_pointer_capture',
                 clip_css=list(rect), pointer_css=list(point), marks=marks,
                 rgb_sha256=hashlib.sha256(pixels.tobytes()).hexdigest())))
         if not prepared:

@@ -170,6 +170,10 @@ def create_app():
         if report is not None:result['source_probe']=report
         return web.json_response(result,headers={'Cache-Control':'no-store'})
     application.router.add_get('/',health);application.router.add_get('/health',health)
+    async def fixed_cycle_history(request):
+        import scoped_http
+        return await scoped_http.history_handler(request,store)
+    application.router.add_get('/v1/fixed-cycles/{cycle_id}',fixed_cycle_history)
     application.router.add_get('/api/collection/model1/source-probe/evidence',diagnostic_image)
     register_collection_routes(application,store=store,enabled=active,start_worker=False)
     if active:

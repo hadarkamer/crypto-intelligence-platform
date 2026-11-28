@@ -218,3 +218,129 @@ class ProtocolHTTP(unittest.IsolatedAsyncioTestCase):
                 disabled=await (await client.get(url,headers=self.auth)).json()
                 self.assertFalse(disabled['ok'])
                 self.assertFalse(disabled['fixed_cycle_id_supported'])
+
+    async def test_sparse_eth_only_uses_existing_queue_and_preserves_ownership(self):
+        import threading
+        from types import SimpleNamespace
+        from numeric_inputs import scoped_dispatch
+        from importlib import import_module
+        paths = [str(HERE/'numeric_integration'),str(HERE/'numeric_inputs'),*sys.path]
+        with patch.object(sys,'path',paths):
+            cycle_worker = import_module('modern_map_cycle')
+            import scoped_entry
+        parent = str(uuid4())
+        model3 = '/api/collection/model3/jobs'
+        manifest = ['ETH:3:1W']
+        body = dict(self.fixed('ETH','1W'),followup_of=parent,followup_targets=manifest)
+        async def submit(value,status=202):
+            r = await self.client.post(model3,json=value,headers=self.auth)
+            payload = await r.json()
+            self.assertEqual(r.status,status,payload)
+            return payload
+        full_waiting = await self.post(self.fixed('ETH','48H'))
+        self.assertIsNone(scoped_dispatch.reserve(self.store))  # Normal range waits for its original BTC head.
+        self.cycle = body['fixed_cycle_id'] = str(uuid4())
+        responses = await asyncio.gather(submit(body),submit(body))
+        self.assertEqual(responses[0]['job_id'],responses[1]['job_id'])
+        await submit(dict(body,request_id=str(uuid4())),409)
+        await submit(dict(body,followup_of=str(uuid4())),409)
+        await submit(dict(body,followup_targets=['ETH:3:48H']),400)
+        await submit(dict(body,followup_of=body['fixed_cycle_id']),400)
+        await submit(dict(body,request_id=str(uuid4()),timeframe='48H',followup_targets=['ETH:3:48H','ETH:3:1W']),409)
+        self.assertIsNone(self.store.claim())  # The legacy worker never takes the sparse job.
+        reservation = scoped_dispatch.reserve(self.store)
+        self.assertEqual(reservation[:2],(responses[0]['job_id'],self.cycle))
+        source_reads = []
+        async def local_source(self, index, row):
+            source_reads.append((index,row['symbol'],row['heatmap_model'],row['timeframe'],str(row['id'])))
+            return {'fixture':'verified-local'},b'fixture'
+        settings = {'COINGLASS_VERIFIED_SYMBOLS':'BTC,ETH','COINGLASS_CYCLE_FIXED_SYMBOLS':'BTC,ETH','COINGLASS_CYCLE_TABS':'2'}
+        with patch.object(sys,'path',paths),patch.dict(os.environ,settings), \
+             patch.object(cycle_worker.ManagedSession,'from_environment',return_value=SimpleNamespace(connection_guard=threading.RLock())), \
+             patch.object(scoped_entry,'canonical_status',return_value={'code':'ready'}), \
+             patch.object(cycle_worker.QueueDrain,'process',local_source):
+            result = await asyncio.wait_for(cycle_worker.run_scoped_cycle(self.store,self.cycle,reservation[2]),5)
+        self.assertEqual(result,'completed')
+        self.assertEqual(source_reads,[(1,'ETH',3,'1W',responses[0]['job_id'])])
+        scoped_dispatch.settle(self.store,reservation,{'reason':'completed','returncode':0})
+        replay = await submit(body,200)
+        self.assertEqual(replay['status'],'ready')
+        another = dict(body,fixed_cycle_id=str(uuid4()),request_id=str(uuid4()))
+        self.assertEqual((await submit(another,409))['error']['job_id'],replay['job_id'])
+        late_original = dict(self.fixed('ETH','1W'),fixed_cycle_id=parent)
+        self.assertEqual((await submit(late_original,409))['error']['code'],'cycle_closed')
+        with self.store.connect() as c:
+            self.assertEqual(c.execute("SELECT count(*) AS n FROM public.ai_collection_bridge_jobs WHERE fixed_cycle_id=%s",(self.cycle,)).fetchone()['n'],1)
+            self.assertEqual(c.execute("SELECT status FROM public.ai_collection_bridge_jobs WHERE id=%s",(full_waiting['job_id'],)).fetchone()['status'],'queued')
+
+    async def test_cycle_history_is_read_only_and_projects_bound_failure_codes(self):
+        import app
+        from psycopg.types.json import Jsonb
+        body = self.fixed('ETH','24H')
+        job = await self.post(body)
+        original = dict(run_id=job['job_id'],identity={'symbol':'ETH','heatmap_model':1,'timeframe':'24H','mode':'Coin'},
+                        failure={'name':'basic_verified_price_axis','condition':'StageFailure'},
+                        basic_opening_axis_motion={'status':'failed','condition':'source_timeout'},
+                        private_data='never return this field')
+        with self.store.connect() as c:
+            c.execute("UPDATE public.ai_collection_bridge_jobs SET status='failed',error_code='source_not_readable',finished_at=now() WHERE id=%s",(job['job_id'],))
+            c.execute("INSERT INTO public.ai_collection_bridge_evidence(job_id,diagnostic) VALUES(%s,%s)",(job['job_id'],Jsonb({'measured_btc_partial_v1':original})))
+        settings={'DATABASE_URL':self.store.dsn,'COINGLASS_COOKIE_HEADER':'synthetic=fixture',
+                  'OPENAI_API_KEY':'fixture','COLLECTION_BRIDGE_ENABLED':'true','COINGLASS_COLLECTOR_TOKEN':self.token}
+        async def dormant(_):
+            await asyncio.sleep(60)
+        with patch.dict(os.environ,settings), patch.object(app,'run_worker',dormant),patch.object(scoped_worker,'run',dormant):
+            async with TestClient(TestServer(app.create_app())) as client:
+                url='/v1/fixed-cycles/'+self.cycle
+                self.assertEqual((await client.get(url)).status,401)
+                self.assertEqual((await client.get('/v1/fixed-cycles/'+str(uuid4()),headers=self.auth)).status,404)
+                self.assertEqual((await client.get('/v1/fixed-cycles/bad',headers=self.auth)).status,400)
+                response=await client.get(url,headers=self.auth)
+                self.assertEqual(response.status,200)
+                value=await response.json()
+                r,=value['jobs']
+                self.assertEqual((r['job_id'],r['error_stage'],r['error_reason']),(job['job_id'],'basic_opening_axis_motion','source_timeout'))
+                self.assertNotIn('private_data',str(value))
+                # An unrelated partial cannot attribute a cause to this job.
+                with self.store.connect() as c:
+                    c.execute("UPDATE public.ai_collection_bridge_evidence SET diagnostic=jsonb_set(diagnostic,'{measured_btc_partial_v1,identity,symbol}','\"BTC\"') WHERE job_id=%s",(job['job_id'],))
+                second=(await (await client.get(url,headers=self.auth)).json())['jobs'][0]
+                self.assertIsNone(second['error_reason'])
+                self.assertEqual(second['error_code'],'source_not_readable')
+
+    async def test_sparse_subset_of_both_lanes_respects_order_and_skipped_positions(self):
+        import threading
+        from types import SimpleNamespace
+        from numeric_inputs import scoped_dispatch
+        from importlib import import_module
+        targets = ['BTC:2:1W','BTC:3:12H','ETH:1:12H','ETH:1:24H','ETH:2:1W','ETH:3:12H']
+        original, jobs = str(uuid4()), {}
+        # Interleave and deliberately submit out of order, without BTC/1/12H in either cycle.
+        for key in reversed(targets):
+            symbol,model,tf = key.split(':')
+            body = dict(self.fixed(symbol,tf),followup_of=original,followup_targets=targets)
+            response = await self.client.post(f'/api/collection/model{model}/jobs',json=body,headers=self.auth)
+            self.assertEqual(response.status,202)
+            jobs[key] = (await response.json())['job_id']
+        reservation = scoped_dispatch.reserve(self.store)
+        paths = [str(HERE/'numeric_integration'),str(HERE/'numeric_inputs'),*sys.path]
+        settings = {'COINGLASS_VERIFIED_SYMBOLS':'BTC,ETH','COINGLASS_CYCLE_FIXED_SYMBOLS':'BTC,ETH','COINGLASS_CYCLE_TABS':'2'}
+        reads = [[],[]]
+        with patch.object(sys,'path',paths),patch.dict(os.environ,settings):
+            worker=import_module('modern_map_cycle')
+            import scoped_entry
+            async def local_source(_,index,row):
+                key = f"{row['symbol']}:{row['heatmap_model']}:{row['timeframe']}"
+                self.assertEqual(str(row['id']),jobs[key])
+                reads[index].append(key)
+                if key=='ETH:1:12H':
+                    raise worker.StageFailure('source_not_readable')
+                return {'fixture':key},b'fixture'
+            with patch.object(worker.ManagedSession,'from_environment',return_value=SimpleNamespace(connection_guard=threading.RLock())), \
+                 patch.object(scoped_entry,'canonical_status',return_value={'code':'ready'}),patch.object(worker.QueueDrain,'process',local_source):
+                self.assertEqual(await asyncio.wait_for(worker.run_scoped_cycle(self.store,self.cycle,reservation[2]),5),'completed')
+        self.assertEqual(reads,[targets[:2],targets[2:]])
+        rows = scoped_http.cycle_history(self.store,self.cycle)
+        self.assertEqual(len(rows),6)
+        self.assertEqual([r['job_id'] for r in rows if r['status']=='failed'],[jobs['ETH:1:12H']])
+        self.assertEqual(sum(r['status']=='ready' for r in rows),5)

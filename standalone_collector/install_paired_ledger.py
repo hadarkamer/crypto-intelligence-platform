@@ -68,6 +68,8 @@ def install(runtime):
            '                    value = await asyncio.to_thread(scoped_http.exact, db, jid, symbol)')
     change('            body, headers = error_response(exc)',
            '            body, headers = error_response(exc)\n'
+           '            if getattr(exc,"recovery_job_id",None):\n'
+           '                body["error"]["job_id"]=exc.recovery_job_id\n'
            '            if getattr(exc,"fixed_cycle_rate_limit",False):\n'
            '                body["error"].update(retry_after_seconds=exc.retry_after_seconds,retry_at=exc.retry_at)\n'
            '                headers["Retry-After"] = str(exc.retry_after_seconds)')

@@ -76,7 +76,7 @@ class MotionPriceTests(TestCase):
                            "relative:'2 h before the latest',layer:'dom',period:'30 min'};display()}")
         self.events=[]
 
-    def collect(self, *, bad_scale=False, change_epoch=False, overlay=False):
+    def collect(self, *, bad_scale=False, change_epoch=False, overlay=False, verify_epoch=None):
         self.page.evaluate('value=>{window.badScale=value;display()}',bad_scale)
         source=Image.open(BytesIO(self.page.screenshot())).convert('RGB')
         self.addCleanup(source.close)
@@ -96,7 +96,7 @@ class MotionPriceTests(TestCase):
                 d.style.cssText='position:fixed;inset:200px auto auto 567px;margin:0;width:70px;height:30px';
                 d.textContent='private';document.body.append(d);d.showPopover()}""")
         return motion.resolve(self.page,source,self.box,self.bounds,marks,None,sample,cache,audit,mark,
-                              'opening',lambda:None,lambda *event:self.events.append(event))
+                              'opening',lambda:None,lambda *event:self.events.append(event),verify_epoch=verify_epoch)
 
     def test_transient_covering_badge_is_excluded_only_after_motion_and_scale(self):
         result=self.collect()
@@ -142,3 +142,107 @@ class MotionPriceTests(TestCase):
         for nonoverlap in ((25,26),(20,24)):
             with self.subTest(tag_band=nonoverlap), self.assertRaises(motion.UnverifiedMotion):
                 motion._moving_value(frames,'y1','y2',(0,0,40,30),nonoverlap,True)
+
+    def test_off_capture_reused_only_after_epoch_and_row_proof(self):
+        calls=[]
+        verified=self.collect(verify_epoch=lambda:calls.append('source_still_current'))
+        self.assertEqual(verified[0],'1,680')
+        self.assertEqual(calls,['source_still_current'])
+        receipt=self.events[-1][1]
+        self.assertEqual((receipt['off_source'],receipt['screenshots'],receipt['ocr_calls']),
+                         ('existing_phase_capture',2,2))
+        self.assertEqual(self.events[-2][1]['origin'],'existing_phase_capture')
+        for metric in ('pointer_wait_ms','acquire_ms','screenshot_ms','decode_ms','decode_reserve_ms'):
+            self.assertGreaterEqual(receipt[metric],0)
+
+    def test_shared_changed_pixel_forces_fresh_off_capture(self):
+        from unittest.mock import patch
+        with patch.object(motion,'_covers_original_axis',return_value=False):
+            result=self.collect(verify_epoch=lambda:self.fail('source crop was not reused'))
+        self.assertEqual(result[0],'1,680')
+        self.assertEqual(self.events[-1][1]['screenshots'],3)
+        self.assertEqual(self.events[-2][1]['origin'],'native_pointer_capture')
+
+    def test_disjoint_pixel_changes_in_the_same_row_do_not_prove_that_row(self):
+        original=Image.new('RGB',(16,16),'white')
+        a=original.copy()
+        b=original.copy()
+        for im in (original,a,b):self.addCleanup(im.close)
+        a.putpixel((5,6),(0,0,0)); b.putpixel((7,6),(0,0,0))
+        self.assertFalse(motion._covers_original_axis(original,a,b,4))
+
+    def test_changed_epoch_during_off_reuse_ends_the_observation(self):
+        def changed():
+            raise motion.StageFailure('source_not_readable','hover_evidence_mismatch')
+        with self.assertRaises(motion.StageFailure):
+            self.collect(verify_epoch=changed)
+        self.assertEqual(self.events[-1][1]['last_step'],'recheck_source_epoch')
+        self.assertEqual(self.events[-1][1]['decode_ms'],0)
+
+    def test_stationary_tag_dimming_preserves_all_strokes_and_punctuation(self):
+        from PIL import ImageDraw
+        tag=Image.new('RGB',(22,15),(240,240,240))
+        ink=ImageDraw.Draw(tag)
+        ink.rectangle((5,3,6,12),fill=(24,24,24))
+        ink.rectangle((11,11,12,13),fill=(24,24,24))
+        shaded=tag.copy()
+        for x in range(tag.width//2):
+            for y in range(tag.height):
+                shaded.putpixel((x,y),tuple(round(v*(.94+x/200)) for v in tag.getpixel((x,y))))
+        self.addCleanup(tag.close)
+        self.addCleanup(shaded.close)
+        cuts=(78,132,186)
+        self.assertTrue(motion._stationary_ink(tag,shaded,cuts))
+        edits=[((11,12),(238,238,238)),((9,11),(24,24,24)),((1,0),(241,241,241))]
+        for xy,rgb in edits:
+            with shaded.copy() as changed:
+                changed.putpixel(xy,rgb)
+                self.assertFalse(motion._stationary_ink(tag,changed,cuts),xy)
+
+    def test_shaded_underlying_tick_needs_calibrated_background_and_all_its_ink(self):
+        from PIL import ImageDraw
+        original=Image.new('RGB',(35,27),(23,27,31))
+        self.addCleanup(original.close)
+        ink=ImageDraw.Draw(original)
+        ink.rectangle((11,8,14,18),fill=(199,205,211))
+        ink.rectangle((21,15,22,17),fill=(165,172,179))
+        tint=original.copy()
+        self.addCleanup(tint.close)
+        for x in range(original.width//2):
+            for y in range(original.height):
+                factor=1-(original.width//2-x)/120
+                tint.putpixel((x,y),tuple(round(v*factor) for v in original.getpixel((x,y))))
+        old=PrintedWord('1.0',10.25,7.8,14.1,11.4,98)
+        cur=PrintedWord('1.0',10.3,7.9,14.2,11.2,97)
+        off=dict(image=original,words=[old]);peer=dict(image=tint,words=[cur])
+        rect=(10,8,25,20)
+        self.assertTrue(motion._same_tick_under_shadow(off,peer,rect))
+        self.assertFalse(motion._same_tick_under_shadow(off,dict(image=tint,words=[]),rect))
+        self.assertFalse(motion._same_tick_under_shadow(off,dict(image=tint,words=[cur._replace(text='1.8')]),rect))
+        # A plausible unchanged OCR reading cannot excuse displaced ink or an opaque veil.
+        for xy,rgb in [((11,12),(23,27,31)),((19,16),(165,172,179)),((12,17),(11,13,15))]:
+            with tint.copy() as altered:
+                altered.putpixel(xy,rgb)
+                self.assertFalse(motion._same_tick_under_shadow(off,dict(image=altered,words=[cur]),rect))
+        with tint.copy() as solid:
+            ImageDraw.Draw(solid).rectangle((10,4,17,22),fill='black')
+            self.assertFalse(motion._same_tick_under_shadow(off,dict(image=solid,words=[cur]),rect))
+
+    def test_acquisition_timeouts_save_only_completed_protected_frames(self):
+        from unittest.mock import patch
+        real=motion.ui.protected_clip
+        for index,state in enumerate(('y1','y2','off')):
+            calls=[]
+            def capture(*a,**kw):
+                calls.append(1)
+                if len(calls)==index+1:
+                    raise motion.StageFailure('source_timeout')
+                return real(*a,**kw)
+            with self.subTest(state=state),patch.object(motion.ui,'protected_clip',side_effect=capture):
+                with self.assertRaises(motion.StageFailure):
+                    self.collect()
+                receipt=self.events[-1][1]
+                self.assertEqual((receipt['condition'],receipt['last_step'],receipt['captures'],receipt['screenshots'],
+                                  receipt['ocr_calls'],receipt['decode_ms']),
+                                 ('source_timeout',state+'_capture',index,index,0,0))
+                self.assertGreater(receipt['acquire_ms'],0)

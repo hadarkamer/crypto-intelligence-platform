@@ -66,7 +66,7 @@ def next_claim(conn, guard, *, symbols=None, model=None, timeframe=None, cycle_i
             AND q.fixed_cycle_id IS NOT NULL
             AND q.symbol=ANY(%s) AND q.heatmap_model BETWEEN %s AND %s AND q.timeframe=ANY(%s)
             AND (%s::uuid IS NULL OR q.fixed_cycle_id=%s::uuid)
-            AND (NOT %s OR {SCOPE_OPEN} AND (q.symbol='BTC' AND q.heatmap_model=1 AND q.timeframe='12H' OR EXISTS (
+            AND (NOT %s OR {SCOPE_OPEN} AND (q.followup_of IS NOT NULL OR q.symbol='BTC' AND q.heatmap_model=1 AND q.timeframe='12H' OR EXISTS (
                     SELECT 1 FROM public.ai_collection_bridge_evidence e WHERE e.job_id=q.id
                     AND e.image_png IS NOT NULL AND e.diagnostic ? 'measured_btc_v1')))
             AND (NOT %s OR NOT EXISTS (SELECT 1 FROM public.ai_collection_bridge_jobs legacy
@@ -75,10 +75,12 @@ def next_claim(conn, guard, *, symbols=None, model=None, timeframe=None, cycle_i
             AND NOT EXISTS (SELECT 1 FROM public.ai_collection_bridge_jobs r WHERE r.status='running'
                 AND (r.fixed_cycle_id IS NULL OR {not_stopped('r')})
                 AND (r.symbol,r.heatmap_model,r.timeframe)=(q.symbol,q.heatmap_model,q.timeframe))
-            ORDER BY q.created_at,q.id FOR UPDATE OF q SKIP LOCKED LIMIT 1) RETURNING *""",
+            ORDER BY CASE WHEN q.followup_of IS NOT NULL AND q.fixed_cycle_id=%s::uuid THEN
+                       array_position(q.followup_targets,concat_ws(':',q.symbol,q.heatmap_model,q.timeframe)) END,
+                     q.created_at,q.id FOR UPDATE OF q SKIP LOCKED LIMIT 1) RETURNING *""",
             (active_basic_symbols() if symbols is None else list(symbols),
              model or 1, model or 3, [timeframe] if timeframe else list(BASIC_RANGES),
-             cycle_id,cycle_id,include_heads,include_heads)).fetchone()
+             cycle_id,cycle_id,include_heads,include_heads,cycle_id)).fetchone()
 
 
 class DispatchBusy(Exception):
@@ -124,12 +126,12 @@ def first_claim(store, fixed_symbols=(), *, cycle_id=None, token=None, report_bu
                 AND (%s::uuid IS NULL OR q.fixed_cycle_id=%s::uuid) AND {SCOPE_OPEN}
                 AND NOT EXISTS (SELECT 1 FROM public.ai_collection_bridge_evidence e WHERE e.job_id=q.id
                     AND e.image_png IS NOT NULL AND e.diagnostic ? 'measured_btc_v1')
-                AND (q.status='running' OR EXISTS (SELECT 1 FROM public.ai_collection_bridge_jobs h
+                AND (q.status='running' OR q.followup_of IS NULL AND (EXISTS (SELECT 1 FROM public.ai_collection_bridge_jobs h
                     WHERE h.fixed_cycle_id=q.fixed_cycle_id AND h.symbol='BTC' AND h.heatmap_model=1
                     AND h.timeframe='12H' AND (h.status IN ('ready','failed') OR h.started_at IS NOT NULL))
                     OR q.created_at < clock_timestamp()-%s*interval '1 second' AND NOT EXISTS (
                     SELECT 1 FROM public.ai_collection_bridge_jobs h WHERE h.fixed_cycle_id=q.fixed_cycle_id
-                    AND h.symbol='BTC' AND h.heatmap_model=1 AND h.timeframe='12H'))""", (cycle_id,cycle_id,JOB_DEADLINE))
+                    AND h.symbol='BTC' AND h.heatmap_model=1 AND h.timeframe='12H')))""", (cycle_id,cycle_id,JOB_DEADLINE))
         if report:
             report('orphan_review_complete')
         row = next_claim(conn,nullcontext(),cycle_id=cycle_id,include_heads=True)
@@ -246,6 +248,7 @@ class QueueDrain:
         self.store, self.held, self.root = store, held, root
         self.first, self.width, self.count = row, width, 0
         self.cycle_id = row.get('fixed_cycle_id')
+        self.followup_targets = row.get('followup_targets') if row.get('followup_of') else None
         self.receipt_recovery = bool(row.get('receipt_recovery'))
         self.fixed_symbols = fixed_symbols if self.cycle_id and not self.receipt_recovery else ()
         self.run_timeout = None
@@ -312,6 +315,22 @@ class QueueDrain:
         # Keep the same tab open while its next expected ledger entry arrives.
         from symbol_jobs import BASIC_RANGES
         symbol = self.fixed_symbols[index]
+        if self.followup_targets:
+            remaining = {key for key in self.followup_targets if key.startswith(symbol + ':')}
+            # A prior target can be recovered by the worksheet before its POST.
+            # Take any admitted target in manifest order, never wait for that gap.
+            deadline = monotonic() + FIXED_IDLE_SECONDS
+            while remaining and not self.closed:
+                row = await self.claim(symbol)
+                if row:
+                    remaining.discard(f"{symbol}:{row['heatmap_model']}:{row['timeframe']}")
+                    yield row
+                    deadline = monotonic() + FIXED_IDLE_SECONDS
+                elif monotonic() >= deadline:
+                    break
+                else:
+                    await asyncio.sleep(2)
+            return
         for model in (1, 2, 3):
             for timeframe in BASIC_RANGES:
                 deadline = monotonic() + FIXED_IDLE_SECONDS

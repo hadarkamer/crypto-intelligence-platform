@@ -2,6 +2,7 @@
 import csv
 from hashlib import sha256
 from itertools import groupby
+from collections import Counter
 from math import ceil, floor
 from statistics import median
 from typing import NamedTuple
@@ -311,11 +312,65 @@ def _refine_partial_tag(image,right,end,band,printed,deadline,audit,cache,key):
     return partial,w._replace(left=x+w.left,top=y+w.top)
 
 
-def _rejected_tag(image, right, end, band, words, deadline, audit, cache, key):
+def _rim_artifact(image, word, band, rect, height):
+    """An OCR box can cover a short band of occluded tick ink or a rounded corner."""
+    if not height or word.height >= height/2:
+        return None
+    x1, y1, x2, y2 = rect
+    left, top = floor(word.left), floor(word.top)
+    right, bottom = ceil(word.left+word.width), ceil(word.top+word.height)
+    if min(left,top)<1 or right+1>=image.width or bottom+1>=image.height:
+        return None
+    pix = image.load()
+    for edge, outward in ((band[0],-1),(band[1],1)):
+        if not top-1 <= edge <= bottom:
+            continue
+        if left>=x1 and right<=x2 and word.width>=3*word.height:
+            # Strokes in separate columns meet the opaque edge and end in a
+            # few rows of exterior ink. A full short tick has no such cutoff.
+            xs = range(left,right)
+            outside_y = edge+outward*ceil(height)
+            if not 0<=outside_y<image.height:
+                continue
+            base = pix[x1-1,outside_y]
+            if max(base)>=128 or not all(_light(pix[x,edge-2*outward]) for x in xs):
+                continue
+            gap = [x for x in xs if pix[x,edge+outward]==base]
+            if not gap:
+                continue
+            # Against the unlabeled gaps, the exposed glyph strokes must still
+            # tint the antialiased rim. Text ending above it has no occlusion proof.
+            rim = Counter(pix[x,edge] for x in gap).most_common(1)[0][0]
+            ink = [all(a>=b for a,b in zip(pix[x,edge],rim)) and pix[x,edge]!=rim and
+                   max(abs(a-b) for a,b in zip(pix[x,edge+outward],base))>32 for x in xs]
+            groups = sum(1 for on,_ in groupby(ink) if on)
+            if groups>=2 and all(pix[x,edge+outward*ceil(height/2)]==base for x in xs):
+                return 'occluded_tick_at_rim'
+        if word.width >= height/2:
+            continue
+        for boundary, direction in ((x1,-1),(x2-1,1)):
+            if not left-1 <= boundary <= right:
+                continue
+            xs = list(range(left-1,right+2))
+            ys = list(range(top-1,bottom+2))
+            if direction<0: xs.reverse()
+            if outward<0: ys.reverse()
+            fill, bg = pix[xs[0],ys[0]], pix[xs[-1],ys[-1]]
+            if not _light(fill) or max(bg)>=128:
+                continue
+            # The entire patch must be a continuous outward fade in *both*
+            # axes. Detached, enclosed or returning dark strokes are glyphs.
+            if all(all(a>=b for a,b in zip(pix[x,y],pix[nx,ny]))
+                   for row,y in enumerate(ys) for col,x in enumerate(xs)
+                   for nx,ny in ((xs[min(col+1,len(xs)-1)],y),(x,ys[min(row+1,len(ys)-1)]))):
+                return 'rounded_badge_corner'
+    return None
+
+
+def _rejected_tag(image, right, end, band, words, deadline, audit, cache, key, *, explicit_reference=None):
     """Read the intact interior once if the primary tag is missing, fragmented or crosses its rim."""
     tags = sorted((w for w in words if band[0]-1 <= w.mark[2] <= band[1]+1), key=lambda w: w.left)
-    if (len(audit.get('ticks', ())) < 4 or (len(tags) == 1 and tags[0].confidence >= 50)
-            or (len(tags) > 1 and any(a.left + a.width > b.left for a,b in zip(tags,tags[1:])))):
+    if len(audit.get('ticks', ())) < 4 or (len(tags) == 1 and tags[0].confidence >= 50):
         return None
     source = _tag_ink(image, right, end, band)
     if not source:
@@ -325,6 +380,25 @@ def _rejected_tag(image, right, end, band, words, deadline, audit, cache, key):
     if not rectangular or left==0 or top==0 or stop==crop.width or bottom==crop.height:
         return None
     reason = 'tag_words_split' if tags else 'tag_word_missing'
+    artifacts = {}
+    if len(tags)>1:
+        heights = [w.height for w in words if w.top+w.height<band[0]-1 or w.top>band[1]+2]
+        if len(heights)>=4:
+            for w in tags:
+                if (w.left+w.width<=x+left or w.left>=x+stop or
+                        w.top+w.height<=y+top or w.top>=y+bottom):
+                    kind = _rim_artifact(image,w,band,(x,y,rx,by),median(heights))
+                    if kind:
+                        artifacts[w] = kind
+        retained = [w for w in tags if w not in artifacts]
+        if artifacts:
+            if len(retained)!=1:
+                return None
+            reason = 'tag_rim_artifacts'
+        elif any(a.left+a.width>b.left for a,b in zip(tags,tags[1:])):
+            return None
+    if explicit_reference is not None and not artifacts:
+        return None
     if len(tags)==1:
         word = tags[0]
         includes_left = word.left < x and word.left + word.width >= x + stop - 1.5
@@ -355,6 +429,13 @@ def _rejected_tag(image, right, end, band, words, deadline, audit, cache, key):
         ticks = [number(t['text'])[0] for t in audit['ticks']]
         if not min(ticks) <= number(old)[0] <= max(ticks) and i!=(0 if includes_left else len(old)-1):
             return None
+    elif artifacts:
+        # A different independent transcription or incomplete ink never passes.
+        if text!=retained[0].text or (explicit_reference is not None and
+                                      number(text)[0]!=number(explicit_reference)[0]):
+            return None
+        audit['tag_rim_artifacts'] = [dict(text=w.text, x=w.mark[1], y=w.mark[2], reason=kind)
+                                      for w,kind in artifacts.items()]
     elif tags:
         pieces = ''.join(w.text for w in tags)
         if pieces not in (text, text.replace(',','')) or any(
@@ -438,7 +519,7 @@ def _record_mark(mark, reason):
     return dict(text=text, x=x, y=y, reason=reason)
 
 
-def axis_scale_live(image,box,bounds,marks,*,reference=None,observe=None,timeout=TIMEOUT,cache=None,pointer_y=None):
+def axis_scale_live(image,box,bounds,marks,*,reference=None,observe=None,timeout=TIMEOUT,cache=None,pointer_y=None,sidebar_levels=None):
     """Calibrate the pointer-off chart and verify any label reported at the active pointer."""
     start=time.monotonic()
     l,t,r,b=bounds
@@ -464,7 +545,7 @@ def axis_scale_live(image,box,bounds,marks,*,reference=None,observe=None,timeout
                 at_pointer.append(mark)
         if pointer_y is not None:
             audit.update(pointer_y=pointer_y, pointer_evidence=pointer_evidence)
-        scale=axis_scale(image,box,bounds,fixed,reference=reference,audit=audit)
+        scale=axis_scale(image,box,bounds,fixed,reference=reference,audit=audit,sidebar_levels=sidebar_levels)
         if scale is not None and not at_pointer:
             return scale
         if scale is None and audit['condition'] not in ('reference_missing','ticks_insufficient','tick_span_insufficient'):
@@ -545,16 +626,17 @@ def axis_scale_live(image,box,bounds,marks,*,reference=None,observe=None,timeout
         elif 'tag_refinement' in audit:
             audit['condition']='reference_tag_incomplete'
             return None
-        scale=axis_scale(image,box,bounds,[*fixed,*(w.mark for w in printed)],reference=reference,audit=audit)
+        scale=axis_scale(image,box,bounds,[*fixed,*(w.mark for w in printed)],reference=reference,audit=audit,sidebar_levels=sidebar_levels)
         adjusted = None
         if (scale is None and 'tag_refinement' not in audit and
                 audit['condition'] in ('reference_missing','reference_conflict','axis_position_conflict','tick_span_insufficient')
-                and reference is None and not any(band[0]-1 <= y <= band[1]+1 for _,_,y in fixed)):
-            adjusted = _rejected_tag(image,r,end,band,printed,deadline,audit,cache,key)
+                and (reference is None or audit['condition']=='reference_conflict')
+                and not any(band[0]-1 <= y <= band[1]+1 for _,_,y in fixed)):
+            adjusted = _rejected_tag(image,r,end,band,printed,deadline,audit,cache,key,explicit_reference=reference)
             if adjusted:
                 tags, full, crop = adjusted
                 printed = [w for w in printed if w not in tags] + [full]
-                scale = axis_scale(image,box,bounds,[*fixed,*(w.mark for w in printed)],reference=reference,audit=audit)
+                scale = axis_scale(image,box,bounds,[*fixed,*(w.mark for w in printed)],reference=reference,audit=audit,sidebar_levels=sidebar_levels)
         if scale is None and audit['condition'] in ('tick_span_insufficient','axis_position_conflict'):
             covered = [w for w in printed if _covered_punctuation(w,band,image,printed)
                        or _cut_tick(w,band,image,regular_height)]
@@ -562,7 +644,7 @@ def axis_scale_live(image,box,bounds,marks,*,reference=None,observe=None,timeout
                 omitted=covered[0]
                 audit['occluded_ticks']=[dict(zip(('text','x','y'),omitted.mark))]
                 printed = [w for w in printed if w is not omitted]
-                scale=axis_scale(image,box,bounds,[*fixed,*(w.mark for w in printed)],reference=reference,audit=audit)
+                scale=axis_scale(image,box,bounds,[*fixed,*(w.mark for w in printed)],reference=reference,audit=audit,sidebar_levels=sidebar_levels)
         if scale is not None and adjusted:
             tags, full, crop = adjusted
             if not tags:

@@ -397,21 +397,30 @@ def _capture_basic_observation(page, symbol, model, timeframe, output, *, guard,
                             column<=datetime.fromisoformat(side['source_time']),'latest_column_not_established')
                 marks=stage('read_numeric_price_axis',lambda:axis_marks(page,box,prior_marks,initial_marks))
                 ocr_cache={}
-                def read_axis(phase,frame,chart,plot,labels,reference,pointer):
+                def read_axis(phase,frame,chart,plot,labels,phase_side,pointer):
+                    reference=phase_side.get('raw_last_price')
                     receipt={}
                     result=None
                     try:
                         result=axis_scale_live(frame,chart,plot,labels,reference=reference,observe=receipt.update,
                                               timeout=ui.limited_timeout(10000)/1000,cache=ocr_cache,
-                                              pointer_y=pointer.get('y'))
+                                              pointer_y=pointer.get('y'),sidebar_levels=phase_side.get('sidebar_levels'))
                         if result is None and base_only and pointer.get('sample') and phase not in motion_budget:
                             mark=motion.ambiguous_mark(receipt)
                             if mark is not None:
                                 motion_budget.add(phase)
                                 same_document()
                                 identity(page,symbol,model,timeframe)
+                                def verify_motion_epoch():
+                                    same_document()
+                                    current_side=overview(page)
+                                    prove_observations(phase_side,current_side,emit,base_only=True)
+                                    then=phase_side.get('raw_last_price')
+                                    now=current_side.get('raw_last_price')
+                                    require(then==now or (then and now and number(then)[0]==number(now)[0]),
+                                            'motion_explicit_reference_changed')
                                 result=motion.resolve(page,frame,chart,plot,labels,reference,pointer['sample'],
-                                                      ocr_cache,receipt,mark,phase,same_document,emit)
+                                                      ocr_cache,receipt,mark,phase,same_document,emit,verify_epoch=verify_motion_epoch)
                                 same_document()
                                 identity(page,symbol,model,timeframe)
                     finally:
@@ -420,7 +429,7 @@ def _capture_basic_observation(page, symbol, model, timeframe, output, *, guard,
                     require(result is not None,receipt.get('condition','axis_unverified'))
                     return result,receipt.get('method','dom_canvas')
                 scale,source_method=stage('basic_verified_price_axis',lambda:read_axis(
-                    'opening',screen,box,bounds,marks,side.get('raw_last_price'),opening_pointer))
+                    'opening',screen,box,bounds,marks,side,opening_pointer))
                 raw_ref,where=scale
                 regions,native_bins,bin_height=stage('basic_classify_latest_edge',lambda:right_edge_regions(
                     screen,bounds,side,scale,model))
@@ -470,7 +479,7 @@ def _capture_basic_observation(page, symbol, model, timeframe, output, *, guard,
                             after=record('recheck_market_update',lambda:overview(page))
                             verified_side,after=record('basic_verify_closing_market',lambda:prove_observations(side,after,emit,base_only=base_only))
                             end_scale,_=record('basic_closing_price_axis',lambda:read_axis(
-                                'closing',final,closing_box,closing_bounds,end_marks,after.get('raw_last_price'),closing_pointer))
+                                'closing',final,closing_box,closing_bounds,end_marks,after,closing_pointer))
                             if number(end_scale[0])[0]!=number(raw_ref)[0]:
                                 emit('stage',dict(name='basic_compare_reference',status='failed',
                                     expected={'reference':raw_ref},received={'reference':end_scale[0]}))
