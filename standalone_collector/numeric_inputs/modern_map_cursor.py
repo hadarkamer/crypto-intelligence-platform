@@ -214,14 +214,15 @@ def decode(frame, x, period, latest):
     return stamp,lag,nearby
 
 
-def read_cursor_pair(page, box, bounds, anchor, timeframe, period, *, expected_column=None, observe=None, refresh_anchor=None):
+def read_cursor_pair(page, box, bounds, anchor, timeframe, period, *, expected_column=None, observe=None, refresh_anchor=None,
+                     failure_frame=None, pointer_fraction=.5):
     """Establish two source-selected cells in one document. Leave the pointer off."""
     seconds=period_seconds(period)
     left,top,right,bottom=bounds
     # The inclusive last native pixel is the only candidate for the edge.
     # Coordinates only select a cell; source text verifies which one it is.
     prior_x=left+.72*(right-left)
-    y=round((top+bottom)/2)
+    y=round(top+(bottom-top)*pointer_fraction)
     off=(max(0,box[0]-2),max(0,box[1]-2))
     watch=page.evaluate_handle(ui.PAINT,[*box,True])
     restored=False
@@ -274,6 +275,7 @@ def read_cursor_pair(page, box, bounds, anchor, timeframe, period, *, expected_c
             except StageFailure as error:
                 if error.code!='source_not_readable':raise
                 if observe:observe('latest' if latest else 'prior','failed',last)
+                if failure_frame:failure_frame(x,y,latest)
                 _fail('latest_cursor_time_unconfirmed' if latest else 'prior_cursor_time_unconfirmed')
 
         # The off-frame and both consistent polls must refer to the same pointer.

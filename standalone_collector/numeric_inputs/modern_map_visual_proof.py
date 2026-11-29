@@ -281,7 +281,7 @@ def glyph_template(frame,box,bounds,receipt,raw,*,tag_band=None):
     return {'source_glyph':_glyph_digest(frame,geometry),'raw':raw}
 
 
-def _certify(frame, box, bounds, receipt, raw, *, reference, sidebar_levels, audit, model, price_step, roles=None, clip=None, template=None):
+def _certify(frame, box, bounds, receipt, raw, *, reference, sidebar_levels, audit, model, price_step, roles=None, clip=None, template=None, checked_rail=False):
     def fail(code):
         audit['condition'] = code
         return None
@@ -364,6 +364,19 @@ def _certify(frame, box, bounds, receipt, raw, *, reference, sidebar_levels, aud
         # erase this stronger same-observation witness. No line proof claimed.
         audit['source_witness'] = 'explicit_reference_and_painted_tag'
         pixel_y = center
+    elif checked_rail and exact_ink:
+        # The native reader's two-sided dash test also covers strokes with
+        # irregular neighbouring backgrounds. Use only the certified source
+        # coordinates, including every unoccluded word and any direct marks.
+        from modern_map_axis import axis_scale
+        marks = [(m['text'],m['x'],m['y']) for m in receipt['ticks']]
+        stroke_audit = {}
+        corroborated = axis_scale(frame,box,bounds,marks,reference=reference,
+                                  sidebar_levels=sidebar_levels,audit=stroke_audit)
+        if corroborated is None or number(corroborated[0])!=number(authoritative):
+            return fail('visual_stroke_unconfirmed')
+        audit['source_witness'] = 'native_dash_and_verified_rail'
+        pixel_y = center
     else:
         audit['visual_evidence_unavailable'] = True
         return fail('visual_stroke_unconfirmed')
@@ -433,3 +446,16 @@ def recheck_template(frame,box,bounds,receipt,template,*,reference=None,sidebar_
             raw = words[0] if len(words)==1 else None
     return _certify(frame,box,bounds,receipt,raw,reference=reference,sidebar_levels=sidebar_levels,
                     template=template,model=model,price_step=price_step,audit={} if audit is None else audit)
+
+
+def certify_axis(frame,box,bounds,receipt,roles,*,clip,reference=None,sidebar_levels=None,
+                 model=None,price_step=None,audit=None,timeout=TIMEOUT,cache=None):
+    """Bind the provider's nominated anchors to complete native words and certify the fresh chart."""
+    from modern_map_visual_axis import native_rail
+    audit={} if audit is None else audit
+    rail=native_rail(frame,box,bounds,receipt,roles,clip=clip,timeout=timeout,cache=cache,audit=audit)
+    if rail is None:
+        return None
+    source,tag=rail
+    return _certify(frame,box,bounds,source,tag['text'],reference=reference,sidebar_levels=sidebar_levels,
+                    model=model,price_step=price_step,audit=audit,roles={'witness':'line_to_tag','tag_y':tag['y']},clip=clip,checked_rail=True)

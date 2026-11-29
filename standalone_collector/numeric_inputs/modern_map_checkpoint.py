@@ -89,7 +89,7 @@ def _numeric_price_receipt(step):
         receipt['reference_candidates']=[value for value in step['reference_candidates'][:1600] if price(value)]
     if type(step.get('ocr_cache_hit')) is bool:
         receipt['ocr_cache_hit']=step['ocr_cache_hit']
-    if step.get('method') in ('dom_canvas','tesseract'):
+    if step.get('method') in ('dom_canvas','tesseract','source_corroborated_vision','fresh_identical_chart'):
         receipt['method']=step['method']
     for key in ('tag_y','tick_residual','tag_residual'):
         if key in step and (step[key] is None or coordinate(step[key])):
@@ -190,6 +190,30 @@ def _observation_receipts(stages):
                 receipts[name] = receipt
         elif name in ('basic_opening_price_readout','basic_closing_price_readout') and status in ('observed','failed'):
             receipts[name]=_numeric_price_receipt(step)
+        elif name in ('basic_opening_visual_intervention','basic_closing_visual_intervention') and status in ('ok','failed','skipped'):
+            # The source image and the provider's free text belong to the private evidence
+            # path. Only the reader's bounded audit fields travel with this checkpoint.
+            receipt = {'status':status}
+            for key in ('initial_condition','condition','proof_condition','last_step','vision_status','independent_source'):
+                value = step.get(key)
+                if isinstance(value,str) and re.fullmatch(r'[a-z][a-z0-9_]{0,79}',value):
+                    receipt[key] = value
+            for key in ('source_time','column_time'):
+                value = step.get(key)
+                if isinstance(value,str) and re.fullmatch(iso_utc,value):
+                    receipt[key] = value
+            if step.get('vision_question') in ('read_tag','identify_roles','trace_line','calibrate_axis','locate_plot','read_column','read_levels'):
+                receipt['vision_question'] = step['vision_question']
+            if step.get('action') in ('move_cursor','read_column_value','widen_chart_region'):
+                receipt['action'] = step['action']
+            binding = step.get('vision_binding')
+            if isinstance(binding,str) and re.fullmatch(r'[a-f0-9]{64}',binding):
+                receipt['vision_binding'] = binding
+            for key in ('vision_elapsed_ms','elapsed_ms'):
+                value = step.get(key)
+                if type(value) in (int,float) and 0 <= value <= 3600000:
+                    receipt[key] = value
+            receipts[name] = receipt
         elif name in ('basic_opening_axis_motion','basic_closing_axis_motion') and status in ('ok','failed'):
             from modern_map_evidence import PRICE
             motion = {'status':status}

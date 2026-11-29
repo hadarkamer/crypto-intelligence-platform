@@ -335,10 +335,12 @@ class ProtocolHTTP(unittest.IsolatedAsyncioTestCase):
                 # A subsequent change of source epoch must retain its own reason.
                 for stage, reason, expected_stage in [
                     ('basic_closing_price_axis','vision_provider_timeout','basic_closing_axis_motion'),
+                    ('basic_closing_price_axis','vision_unknown','basic_closing_visual_intervention'),
                     ('basic_verify_closing_market','closing_column_changed','basic_verify_closing_market'),
                 ]:
                     changed = dict(original, failure={'name':stage,'condition':reason},
-                        basic_closing_axis_motion={'status':'failed','condition':'vision_provider_timeout'})
+                        basic_closing_axis_motion={'status':'failed','condition':'vision_provider_timeout'},
+                        basic_closing_visual_intervention={'status':'failed','condition':'vision_unknown'})
                     with self.store.connect() as c:
                         c.execute("UPDATE public.ai_collection_bridge_evidence SET diagnostic=%s WHERE job_id=%s",
                                   (Jsonb({'measured_btc_partial_v1':changed}), job['job_id']))

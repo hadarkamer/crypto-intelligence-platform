@@ -273,7 +273,8 @@ def _process_basic_btc(root, run_id, acknowledge, *, base_only,target=('BTC',1,'
             raise StageFailure('source_not_readable','unexpected_enrichment_in_base_only')
         record = dict(run_id=run_id,snapshot=snapshot,image_sha256=result['evidence']['sha256'])
         extra = [s for s in stages if s.get('name') in
-                 ('basic_opening_axis_motion','basic_closing_axis_motion','basic_reobserve')]
+                 ('basic_opening_axis_motion','basic_closing_axis_motion','basic_reobserve',
+                  'basic_opening_visual_intervention','basic_closing_visual_intervention')]
         if extra:
             record['observation_diagnostics'] = _observation_receipts(extra)
         if path.exists():

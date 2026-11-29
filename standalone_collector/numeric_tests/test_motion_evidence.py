@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from PIL import Image
-from modern_map_checkpoint import retain_motion_evidence
+from modern_map_checkpoint import _observation_receipts, retain_motion_evidence
 
 
 def png(size, colour):
@@ -43,3 +43,15 @@ class MotionEvidenceTests(TestCase):
         self.assertIsNone(retain_motion_evidence(self.path, self.frames))
         self.assertEqual(self.path.read_bytes(), self.original)
         self.assertIsNone(retain_motion_evidence(self.path, {}))
+
+    def test_early_question_can_have_a_receipt_without_claiming_a_column(self):
+        stage = dict(name='basic_opening_visual_intervention',status='failed',
+            vision_question='read_column',column_time=None,source_time='2026-11-29T13:20:00Z',
+            initial_condition='latest_column_missing',vision_binding='b'*64,
+            vision_status='unknown',vision_elapsed_ms=120,condition='vision_unknown',
+            account='private',reply='do not retain')
+        result = _observation_receipts([stage])[stage['name']]
+        self.assertEqual(result['vision_binding'], stage['vision_binding'])
+        self.assertEqual(result['initial_condition'], 'latest_column_missing')
+        self.assertEqual(result['vision_elapsed_ms'],120)
+        self.assertFalse({'column_time','account','reply'}.intersection(result))

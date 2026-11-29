@@ -1,4 +1,4 @@
-"""The browser has no provider credentials. Only its own IPC lane can request a price-role reading."""
+"""The browser has no provider credentials. Its job-scoped IPC lane can request a reading of protected source pixels."""
 import asyncio
 import base64
 import hashlib
@@ -7,6 +7,7 @@ from http.client import HTTPException, HTTPSConnection
 from io import BytesIO
 import json
 import os
+import re
 import time
 
 HOST = 'trade-plan-pad.lovable.app'
@@ -17,14 +18,32 @@ STATES = ('y1','y2','off')
 QUESTIONS = {'trace_line': ('off',), 'read_tag': ('off',), 'identify_roles': STATES}
 
 
-def frame_payload(frames, phase, column, question=None):
+CHART_QUESTIONS = frozenset(('calibrate_axis','read_column','read_levels','locate_plot'))
+ACTIONS = frozenset(('move_cursor','read_column_value','widen_chart_region'))
+
+def callback_timeout(question):
+    return 16 if question in CHART_QUESTIONS else CALLBACK_TIMEOUT_SECONDS
+
+def frame_payload(frames, phase, column, question=None, *, source_time=None, actions=(), issue=None):
     """Encode the same inspected chart pixels without browser chrome or image metadata."""
-    if question is not None and question not in QUESTIONS:
+    if question in CHART_QUESTIONS:
+        states = tuple(frames)
+        modes = [('off',)]
+        if question != 'calibrate_axis':
+            modes.append(('probe',))
+        if question == 'read_column':
+            modes.append(('early','last','off'))
+        if states not in modes or not isinstance(actions,(tuple,list)) or not all(isinstance(a,str) and a in ACTIONS for a in actions) or len(set(actions)) != len(actions):
+            return None
+        if issue is not None and (not isinstance(issue,str) or not re.fullmatch(r'[a-z][a-z0-9_]{0,79}',issue)):
+            return None
+    elif question is None or question in QUESTIONS:
+        states = QUESTIONS[question] if question else STATES
+    else:
         return None
-    states = QUESTIONS[question] if question is not None else STATES
     if not all(state in frames and 'image' in frames[state] for state in states):
         return None
-    width,height = frames['off']['image'].size
+    width,height = frames[states[0]]['image'].size
     if phase not in ('opening','closing') or not 16<width<=450 or not 32<height<=1400:
         return None
     encoded=[]
@@ -44,6 +63,10 @@ def frame_payload(frames, phase, column, question=None):
     result = dict(stage=phase,column=column,width=width,height=height,frames=encoded)
     if question is not None:
         result['question'] = question
+    if question in CHART_QUESTIONS:
+        result.update(source_time=source_time,actions=list(actions))
+        if issue is not None:
+            result['issue']=issue
     return result
 
 
@@ -65,20 +88,26 @@ def server_read(row, evidence):
     if len(key)<32:
         return {'status':'service_unavailable'}
     keys = {'stage','column','width','height','frames'}
-    if not isinstance(evidence, dict) or set(evidence) not in (keys, keys | {'question'}):
+    if not isinstance(evidence,dict):
         return {'status':'invalid_evidence'}
-    if 'question' in evidence and evidence['question'] not in QUESTIONS:
+    question = evidence.get('question')
+    if question in CHART_QUESTIONS:
+        keys.update(('question','source_time','actions'))
+        variants=(keys,keys|{'issue'})
+    else:
+        variants=(keys,keys|{'question'})
+    if set(evidence) not in variants or (question is not None and question not in QUESTIONS and question not in CHART_QUESTIONS):
         return {'status':'invalid_evidence'}
     job=str(row['id'])
     payload=dict(evidence,job=job,cycle=str(row['fixed_cycle_id']),symbol=row['symbol'],
                  model=row['heatmap_model'],timeframe=row['timeframe'],mode='Coin')
-    data=json.dumps(payload,separators=(',',':')).encode()
+    data=json.dumps(payload,separators=(',',':'),sort_keys=question in CHART_QUESTIONS).encode()
     if len(data)>MAX_BODY:
         return {'status':'invalid_evidence'}
     binding=hashlib.sha256(data).hexdigest()
     ts=str(int(time.time()))
     mac=hmac.digest(key.encode(),f'coinglass-price-labels-v1\n{ts}\n{binding}'.encode(),'sha256').hex()
-    client=HTTPSConnection(HOST,timeout=CALLBACK_TIMEOUT_SECONDS)
+    client=HTTPSConnection(HOST,timeout=callback_timeout(question))
     try:
         client.request('POST',PATH,body=data,headers={'Content-Type':'application/json',
                        'X-DH-Time':ts,'X-DH-Signature':mac})
@@ -91,7 +120,9 @@ def server_read(row, evidence):
                         stage=payload['stage'], column=payload['column'])
         if 'question' in evidence:
             expected['question'] = evidence['question']
-        if not isinstance(reply, dict) or any(reply.get(k) != v for k,v in expected.items()):
+        if question in CHART_QUESTIONS:
+            expected.update(source_time=evidence['source_time'],issue=evidence.get('issue'))
+        if not isinstance(reply, dict) or any(k not in reply or reply[k] != v for k,v in expected.items()):
             return {'status':'stale_or_unbound_reply'}
         allowed = {'assigned','unknown','needs_observation','invalid_evidence','incomplete_reply',
                    'provider_unavailable','provider_timeout','provider_rate_limited','provider_quota',
@@ -102,12 +133,15 @@ def server_read(row, evidence):
         result = {k: reply.get(k) for k in ('status', 'roles', 'usage')}
         if 'question' in evidence:
             result.update(expected)
-            for k in ('model','elapsed_ms','http_status','provider_request_id'):
+            for k in ('model','elapsed_ms','http_status','provider_request_id','slot','reserved_micro_usd',
+                      'request_started_at','response_received_at','delivery_state'):
                 result[k] = reply.get(k)
         print('COINGLASS_PRICE_VISION '+json.dumps(dict(expected,job_id=job,status=result['status'],usage=result['usage'],
               elapsed_ms=reply.get('elapsed_ms'),http_status=reply.get('http_status'))),flush=True)
         return result
-    except (HTTPException,ValueError,OSError,TimeoutError):
+    except TimeoutError:
+        return {'status':'callback_timeout'}
+    except (HTTPException,ValueError,OSError):
         return {'status':'callback_unavailable'}
     finally:
         client.close()

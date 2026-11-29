@@ -482,24 +482,25 @@ def _corroborate_roles(reply,frames,clip,tag_band,explicit_price):
 
 
 def _dispatch_question(phase, audit, advisor, frames, question, sample, guard_epoch, check_column, spend,
-                       *,remaining_job=None,local_seconds=0):
+                       *,remaining_job=None,local_seconds=0,source_time=None,actions=(),issue=None):
     """The sole one-per-job allowance covers both phases and a source restart."""
     from modern_map_vision import frame_payload
     if not advisor:
         raise UnverifiedMotion('vision_service_unavailable')
     need('vision_dispatched' not in spend, 'vision_job_already_reserved')
-    evidence=frame_payload(frames,phase,sample['latest_time'],question=question)
+    options=dict(source_time=source_time,actions=actions,issue=issue) if issue else {}
+    evidence=frame_payload(frames,phase,sample.get('latest_time'),question=question,**options)
     need(evidence,'vision_invalid_evidence')
     started_check=time.monotonic()
     guard_epoch()
-    check_column()
+    if check_column:check_column()
     # Opening also owes a separate closing observation. Leave room for the
     # callback, the measured source rechecks and the remaining local decode
     # allocation, using the actual deadline of the native job.
     if remaining_job:
-        from modern_map_vision import CALLBACK_TIMEOUT_SECONDS
+        from modern_map_vision import callback_timeout
         checks=(time.monotonic()-started_check)*(2 if phase=='opening' else 1)
-        need(remaining_job()>CALLBACK_TIMEOUT_SECONDS+checks+local_seconds,'vision_job_time_insufficient')
+        need(remaining_job()>callback_timeout(question)+checks+local_seconds,'vision_job_time_insufficient')
     # HMAC and durable server reservation bind the request to the current lane's
     # job. Mark before IPC even if the send or acknowledgement is lost.
     spend.add('vision_dispatched')
@@ -514,7 +515,7 @@ def _dispatch_question(phase, audit, advisor, frames, question, sample, guard_ep
         audit['vision_binding']=reply['binding']
     # A returned price or requested follow-up cannot reopen a stale observation.
     guard_epoch()
-    check_column()
+    if check_column:check_column()
     need(status in ('assigned','needs_observation'), 'vision_'+status)
     return reply
 
@@ -616,7 +617,7 @@ def _confirm_cursor_scale(frames,w1,w2,result):
 
 
 def resolve(page,frame,box,bounds,labels,reference,sample,cache,receipt,mark,phase,guard,emit,*,verify_epoch=None,
-            verify_vision_column=None,sidebar_levels=None,source_surface=None,vision_spend=None,templates=None,epoch_key=None,model=None,price_step=None,prechecked=False):
+            verify_vision_column=None,sidebar_levels=None,source_surface=None,vision_spend=None,templates=None,epoch_key=None,model=None,price_step=None,prechecked=False,defer_static=False):
     """Keep the clear path unchanged. Additional source work is bounded per ambiguous phase."""
     from modern_map_visual_proof import adjudicate,eligible,glyph_template,local_proof,recheck_template
     started=time.monotonic()
@@ -684,9 +685,9 @@ def resolve(page,frame,box,bounds,labels,reference,sample,cache,receipt,mark,pha
                     except UnverifiedMotion as first:
                         # Cursor attribution requires three real observations, an unchanged
                         # phase axis and two independent numeric source events.
-                        if not (assisted and all(f.get('words') for f in frames.values())
-                                and frames['y1']['marks'] and frames['y2']['marks']
-                                and _axis_unchanged(frames,frame,clip,bounds) and eligible(frame,box,bounds,receipt)):
+                        if not (assisted and set(frames)=={'y1','y2','off'}
+                                and all(f.get('image') is not None for f in frames.values())
+                                and _axis_unchanged(frames,frame,clip,bounds)):
                             raise
                         audit['motion_condition']=str(first)
                         question='identify_roles'
@@ -718,6 +719,10 @@ def resolve(page,frame,box,bounds,labels,reference,sample,cache,receipt,mark,pha
                         # Label roles were solved, but the line/scale check remained open.
                         question='trace_line'
             need(assisted,'visual_source_unconfirmed')
+            if defer_static and question!='identify_roles':
+                # The caller sends a pre-calibration question with both line and
+                # complete rail evidence. Never spend the job slot twice.
+                raise UnverifiedMotion(optics.get('condition') or receipt['condition'])
             if question!='identify_roles':
                 clip=_visual_crop(frame,box,bounds,source_surface)
                 crop=stack.enter_context(frame.crop((clip[0],clip[1],clip[0]+clip[2],clip[1]+clip[3])))
@@ -767,10 +772,6 @@ def resolve(page,frame,box,bounds,labels,reference,sample,cache,receipt,mark,pha
                         if mark is None:
                             result=local_proof(frame,box,bounds,receipt,audit=optics,
                                                **dict(proof_options,reference=explicit))
-                elif action=='widen_chart_region':
-                    # The largest permitted crop was already submitted; the local line
-                    # verifier already inspected the whole protected plot to its rail.
-                    raise UnverifiedMotion('vision_wider_region_unavailable')
                 need(result is not None,'vision_observation_inconclusive')
                 verify_vision_column()
                 return publish(result,'source_followup_observation')
@@ -797,6 +798,8 @@ def resolve(page,frame,box,bounds,labels,reference,sample,cache,receipt,mark,pha
     except UnverifiedMotion as exc:
         audit['condition']=str(exc)
         receipt['condition']=str(exc)
+        if optics.get('precision_unavailable'):
+            receipt['native_precision_condition']=optics.get('condition')
         return None
     except asyncio.CancelledError:
         audit['condition']='motion_cancelled'
