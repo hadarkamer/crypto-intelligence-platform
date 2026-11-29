@@ -172,6 +172,64 @@ def _cut_tick(word, band, image, height):
     return any(not strokes(offset) for offset in range(3, floor(height)))
 
 
+def _covered_tick_glyph(word, band, image, words):
+    """Require a same-rail glyph fragment whose continuing strokes an opaque badge covers."""
+    low, high = band
+    _, _, y = word.mark
+    if low-1 <= y <= high+1:
+        return False
+    edge, step = (low, 1) if y < low else (high, -1)
+    neighbours = [w for w in words if w.confidence >= 90 and
+                  (w.top+w.height < low-1 or w.top > high+2)]
+    if min(sum(w.mark[2] < low for w in neighbours), sum(w.mark[2] > high for w in neighbours)) < 2:
+        return False
+    height = ceil(median(w.height for w in neighbours))
+    if abs(edge-y) > height or min(edge, image.height-1-edge) < height+2:
+        return False
+    pixels = image.load()
+    before = edge-step*(height+2)
+    rim = edge-step
+    for other in neighbours:
+        xs = range(max(1,ceil(max(word.left,other.left))), min(image.width-1,floor(min(
+            word.left+word.width,other.left+other.width))))
+        clean = floor(other.top)-2 if step == 1 else ceil(other.top+other.height)+2
+        if len(xs) < height or not height+2 <= clean < image.height-height-2:
+            continue
+        bg = pixels[xs[0],clean]
+        if max(bg)>=64 or any(pixels[x,clean]!=bg or pixels[x,before]!=bg for x in xs):
+            continue
+        def first_ink(start):
+            return next((row for row in range(start,start+step*(height+2),step)
+                         if any(pixels[x,row]!=bg for x in xs)), None)
+        subject, exemplar = first_ink(before), first_ink(clean)
+        if subject is None or exemplar is None or abs(rim-subject)<2:
+            continue
+        shift = exemplar-subject
+        # A matching column of the intact glyph continues underneath the first
+        # opaque row. Between the words compare original pixels, never their
+        # numerical interpretation. Allow an antialiased border at the rim.
+        for x in xs:
+            if (not _light(pixels[x,edge]) or not _light(pixels[x,edge+step])
+                    or pixels[x,rim+shift]==bg or pixels[x,edge+shift]==bg):
+                continue
+            exposed = range(subject,rim,step)
+            if not all(pixels[x,row]==pixels[x,row+shift] for row in exposed):
+                continue
+            neighbourhood = range(max(xs.start,x-2),min(xs.stop,x+3))
+            if (not any(pixels[x,row]!=bg for row in exposed) or
+                    not all(pixels[a,row]==pixels[a,row+shift] for a in neighbourhood for row in exposed)):
+                continue
+            bgx = next((a for a in xs if pixels[a,edge]==pixels[x,edge] and pixels[a,rim+shift]==bg
+                        and pixels[a,edge+shift]==bg and all(pixels[a,row]==pixels[a,row+shift] for row in exposed)),None)
+            if bgx is None:
+                continue
+            contrast = [a-b for a,b in zip(pixels[x,rim],pixels[bgx,rim])]
+            ink = [a-b for a,b in zip(pixels[x,rim+shift],bg)]
+            if any(contrast) and all(0<=a<=b for a,b in zip(contrast,ink)):
+                return True
+    return False
+
+
 def _light(rgb):
     return min(rgb)>178 and max(rgb)-min(rgb)<12
 
@@ -639,7 +697,7 @@ def axis_scale_live(image,box,bounds,marks,*,reference=None,observe=None,timeout
                 scale = axis_scale(image,box,bounds,[*fixed,*(w.mark for w in printed)],reference=reference,audit=audit,sidebar_levels=sidebar_levels)
         if scale is None and audit['condition'] in ('tick_span_insufficient','axis_position_conflict'):
             covered = [w for w in printed if _covered_punctuation(w,band,image,printed)
-                       or _cut_tick(w,band,image,regular_height)]
+                       or _cut_tick(w,band,image,regular_height) or _covered_tick_glyph(w,band,image,printed)]
             if len(covered)==1:
                 omitted=covered[0]
                 audit['occluded_ticks']=[dict(zip(('text','x','y'),omitted.mark))]

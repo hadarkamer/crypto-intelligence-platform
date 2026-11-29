@@ -71,7 +71,7 @@
     },
     "modern_map_axis_ocr.py": {
       "path": "numeric_inputs/modern_map_axis_ocr.py",
-      "sha256": "9a045971b6289f5d9a7583681c065faff33c79678f4ea3b93b2939bf1129e0cb"
+      "sha256": "47f684e5b2bc357b6830f2f1e6a36d890f9945db325c07391d5d1298f56c675c"
     },
     "modern_map_basic.py": {
       "path": "numeric_inputs/modern_map_basic.py",
