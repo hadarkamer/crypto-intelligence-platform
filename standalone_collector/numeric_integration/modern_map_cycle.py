@@ -147,6 +147,22 @@ def first_claim(store, fixed_symbols=(), *, cycle_id=None, token=None, report_bu
                     row['receipt_recovery'] = bool(conn.execute("""SELECT 1 FROM public.ai_collection_bridge_evidence
                         WHERE job_id=%s AND image_png IS NOT NULL AND diagnostic ? 'measured_btc_v1'""",
                         (row['id'],)).fetchone())
+                    if row.get('followup_targets'):
+                        # A resumed drain must continue waiting for never-submitted targets, but
+                        # completed ledger rows and already recoverable parent results need no tab.
+                        terminal = conn.execute("""SELECT symbol,heatmap_model,timeframe
+                            FROM public.ai_collection_bridge_jobs WHERE fixed_cycle_id=%s
+                            AND status IN ('ready','failed')
+                            UNION
+                            SELECT p.symbol,p.heatmap_model,p.timeframe FROM public.ai_collection_bridge_jobs p
+                            WHERE p.status='ready' AND (p.fixed_cycle_id=%s OR p.followup_of=%s)
+                            AND NOT EXISTS (SELECT FROM public.ai_collection_bridge_jobs pending
+                                WHERE pending.fixed_cycle_id=%s AND pending.status IN ('queued','running')
+                                AND (pending.symbol,pending.heatmap_model,pending.timeframe)=
+                                    (p.symbol,p.heatmap_model,p.timeframe))""",
+                            (row['fixed_cycle_id'],row['followup_of'],row['followup_of'],row['fixed_cycle_id'])).fetchall()
+                        completed = {f"{item['symbol']}:{item['heatmap_model']}:{item['timeframe']}" for item in terminal}
+                        row['followup_targets'] = [key for key in row['followup_targets'] if key not in completed]
             return conn,row
     except BaseException:
         conn.close()

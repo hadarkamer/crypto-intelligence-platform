@@ -111,7 +111,7 @@
     },
     "modern_map_reader.py": {
       "path": "numeric_inputs/modern_map_reader.py",
-      "sha256": "e9d0f8060da67240caf962b82abcdf95a90e6e43d7f1c865d59933a6e9ea44b8"
+      "sha256": "3ae37c73e457ee7ae8a551ba837a899511d5e348c9b37100d78f97267f5cedc5"
     },
     "modern_map_surface.py": {
       "path": "numeric_inputs/modern_map_surface.py",

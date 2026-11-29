@@ -433,7 +433,6 @@ def open_verified_map(page, symbol, model, timeframe, *, guard=None, observe=Non
 
     def sample(current_model, expected_range, *, requested):
         nonlocal observed_mismatch
-        observed_mismatch = None
         url = map_url(symbol, current_model)
         check_route((entry, wanted))
         if page.url != url:
@@ -444,6 +443,7 @@ def open_verified_map(page, symbol, model, timeframe, *, guard=None, observe=Non
         trace['mode_coin'] = bool(choice(page, 'Coin'))
         trace['loading'] = bool(visible(page.get_by_text(re.compile(r'^Loading(?:…|\.\.\.)?$', re.I))))
         if trace['loading']:
+            observed_mismatch = None
             return None
         if active != current_model or not trace['mode_coin']:
             observed_mismatch = 'map_model_unverified' if active != current_model else 'map_coin_mode_unverified'
@@ -465,6 +465,7 @@ def open_verified_map(page, symbol, model, timeframe, *, guard=None, observe=Non
         if expected_range and selected != expected_range:
             observed_mismatch = 'map_range_unverified'
             return None
+        observed_mismatch = None
         if requested and guard:
             guard()
         check(visible(page.get_by_text('Market overview',exact=True)))
