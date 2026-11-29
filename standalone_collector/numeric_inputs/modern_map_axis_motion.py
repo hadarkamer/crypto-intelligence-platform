@@ -581,14 +581,14 @@ def _corroborate_roles(reply,frames,clip,tag_band,explicit_price):
 
 
 def _dispatch_question(phase, audit, advisor, frames, question, sample, guard_epoch, check_column, spend,
-                       *,remaining_job=None,local_seconds=0,source_time=None,actions=(),issue=None):
+                       *,remaining_job=None,local_seconds=0,source_time=None,actions=(),issue=None,bands=None):
     """The sole one-per-job allowance covers both phases and a source restart."""
     from modern_map_vision import frame_payload
     if not advisor:
         raise UnverifiedMotion('vision_service_unavailable')
     need('vision_dispatched' not in spend, 'vision_job_already_reserved')
     options=dict(source_time=source_time,actions=actions,issue=issue) if issue else {}
-    evidence=frame_payload(frames,phase,sample.get('latest_time'),question=question,**options)
+    evidence=frame_payload(frames,phase,sample.get('latest_time'),question=question,bands=bands,**options)
     need(evidence,'vision_invalid_evidence')
     started_check=time.monotonic()
     guard_epoch()
@@ -624,6 +624,25 @@ def _dispatch_question(phase, audit, advisor, frames, question, sample, guard_ep
 
 def question_for(receipt):
     return 'trace_line' if receipt.get('reference') or len(receipt.get('reference_candidates',[]))==1 else 'read_tag'
+
+
+def _role_bands(frames, clip, tag_band):
+    """Three disjoint regions expressed in original crop pixels, ordered top to bottom.
+
+    The returned letter has no semantic role. Attributions still require matching
+    prices, the stationary tag, two native cursor witnesses and the verified scale.
+    """
+    top,height=clip[1],clip[3]
+    centers=sorted([(tag_band[0]+tag_band[1])//2-top,
+                    *(frames[name]['point'][1]-top for name in ('y1','y2'))])
+    if centers[0]<7 or centers[-1]>=height-7 or min(b-a for a,b in zip(centers,centers[1:]))<6:
+        return None
+    spans=[]
+    for i,center in enumerate(centers):
+        gaps=[abs(center-peer) for j,peer in enumerate(centers) if i!=j]
+        half=min(7,(min(gaps)-1)//2)
+        spans.append([center-half,center+half])
+    return spans
 
 
 def _visual_crop(frame,chart,bounds,surface,max_width=450):
@@ -841,9 +860,10 @@ def resolve(page,frame,box,bounds,labels,reference,sample,cache,receipt,mark,pha
             _unobstructed(page,box,clip)
             local_remaining=ui.limited_timeout(1000*TIMEOUT)
             local_deadline.close()
+            bands=_role_bands(frames,clip,receipt['tag_bands'][0]) if question=='identify_roles' else None
             reply=_dispatch_question(phase,audit,advisor,evidence,question,sample,verify_epoch,
                                      verify_vision_column,vision_spend,local_seconds=local_remaining/1000,
-                                     remaining_job=getattr(page,'__dict__',{}).get('visual_job_seconds_left'))
+                                     remaining_job=getattr(page,'__dict__',{}).get('visual_job_seconds_left'),bands=bands)
             local_deadline.enter_context(ui.map_access_budget(ui.limited_timeout(local_remaining)/1000))
             roles=reply.get('roles') or {}
             need(isinstance(roles,dict),'vision_incomplete_reply')

@@ -135,6 +135,7 @@ def failure_cause(connection, job_ids):
     columns = ','.join(f"p->'{phase}'->>'status' AS {phase}_status,"
                        f"p->'{phase}'->>'condition' AS {phase}_reason" for phase in phases)
     rows = connection.execute(f"""SELECT j.id,p#>>'{{failure,name}}' AS stage,p#>>'{{failure,condition}}' AS reason,
+            p#>>'{{failure,secondary_guard_code}}' AS navigation_guard,
             {columns}
         FROM public.ai_collection_bridge_jobs j JOIN public.ai_collection_bridge_evidence e ON e.job_id=j.id
         CROSS JOIN LATERAL (SELECT e.diagnostic->'measured_btc_partial_v1' AS p) partial
@@ -145,6 +146,8 @@ def failure_cause(connection, job_ids):
     causes = {}
     for row in rows:
         stage, reason = row['stage'], row['reason']
+        if stage == 'map_navigation' and row['navigation_guard'] == 'source_navigation_changed':
+            reason = 'source_navigation_changed'
         if stage in ('basic_verified_price_axis', 'basic_closing_price_axis'):
             prefix = 'basic_closing_' if stage == 'basic_closing_price_axis' else 'basic_opening_'
             for phase in phases:

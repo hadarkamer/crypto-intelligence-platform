@@ -179,15 +179,17 @@ def create_app():
     if active:
         async def lifecycle(app):
             await asyncio.to_thread(store.initialize)
-            import scoped_worker
+            import scoped_driver, scoped_worker
             legacy = asyncio.create_task(run_worker(store))
             paired = asyncio.create_task(scoped_worker.run(store))
+            driver = asyncio.create_task(scoped_driver.run())
             try:
                 yield
             finally:
                 legacy.cancel()
                 paired.cancel()
-                await asyncio.gather(legacy, paired, return_exceptions=True)
+                driver.cancel()
+                await asyncio.gather(legacy, paired, driver, return_exceptions=True)
         application.cleanup_ctx.append(lifecycle)
     return application
 

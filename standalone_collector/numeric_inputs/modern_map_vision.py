@@ -24,7 +24,7 @@ ACTIONS = frozenset(('move_cursor','read_column_value','widen_chart_region'))
 def callback_timeout(question):
     return 16 if question in CHART_QUESTIONS else CALLBACK_TIMEOUT_SECONDS
 
-def frame_payload(frames, phase, column, question=None, *, source_time=None, actions=(), issue=None):
+def frame_payload(frames, phase, column, question=None, *, source_time=None, actions=(), issue=None, bands=None):
     """Encode the same inspected chart pixels without browser chrome or image metadata."""
     if question in CHART_QUESTIONS:
         states = tuple(frames)
@@ -52,7 +52,19 @@ def frame_payload(frames, phase, column, question=None, *, source_time=None, act
         if im.size!=(width,height) or im.mode!='RGB':
             return None
         buf=BytesIO()
-        im.save(buf,'PNG')
+        if bands is None:
+            im.save(buf,'PNG')
+        else:
+            from PIL import ImageDraw
+            # Only the provider's copy is annotated. Native validation uses the original pixels.
+            with im.copy() as marked:
+                draw=ImageDraw.Draw(marked)
+                for letter,(a,b) in zip('ABC',bands):
+                    midpoint=(a+b)//2
+                    draw.rectangle((0,midpoint-6,12,midpoint+6),fill='#122437')
+                    draw.text((2,midpoint-5),letter,fill='#ffffff')
+                    draw.line((13,midpoint,18,midpoint),fill='#ffffff')
+                marked.save(buf,'PNG')
         png=buf.getvalue()
         if not 45<=len(png)<=192*1024:
             return None
@@ -63,6 +75,10 @@ def frame_payload(frames, phase, column, question=None, *, source_time=None, act
     result = dict(stage=phase,column=column,width=width,height=height,frames=encoded)
     if question is not None:
         result['question'] = question
+    if bands is not None:
+        if question != 'identify_roles':
+            return None
+        result['bands'] = bands
     if question in CHART_QUESTIONS:
         result.update(source_time=source_time,actions=list(actions))
         if issue is not None:
@@ -95,7 +111,7 @@ def server_read(row, evidence):
         keys.update(('question','source_time','actions'))
         variants=(keys,keys|{'issue'})
     else:
-        variants=(keys,keys|{'question'})
+        variants=(keys,keys|{'question'},keys|{'question','bands'} if question=='identify_roles' else keys)
     if set(evidence) not in variants or (question is not None and question not in QUESTIONS and question not in CHART_QUESTIONS):
         return {'status':'invalid_evidence'}
     job=str(row['id'])
