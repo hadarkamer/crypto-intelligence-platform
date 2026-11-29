@@ -63,7 +63,7 @@
     },
     "modern_map_axis.py": {
       "path": "numeric_inputs/modern_map_axis.py",
-      "sha256": "e41e81a6f1f3e70cf4335bf0e19e41a602f0559b79f088da8a7f2d7ec72ad081"
+      "sha256": "18bf119974c4c5e17ce59d6f20a165a0716323337574ad2a84903a82f6cd2c30"
     },
     "modern_map_axis_motion.py": {
       "path": "numeric_inputs/modern_map_axis_motion.py",
@@ -87,7 +87,7 @@
     },
     "modern_map_checkpoint.py": {
       "path": "numeric_inputs/modern_map_checkpoint.py",
-      "sha256": "8829255a5e8f41507d4509526639360e5b64d46249742186647eac306116f4a2"
+      "sha256": "18044821c8f770497f58d9926cb5a025c3ee19a5ef041985b79134b799d54b34"
     },
     "modern_map_cursor.py": {
       "path": "numeric_inputs/modern_map_cursor.py",

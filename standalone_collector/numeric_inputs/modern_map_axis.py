@@ -46,6 +46,117 @@ def _printed_reference_interval(raw, rows):
     return None
 
 
+def _band_edge_dashes(image, left, right, y):
+    """Prove an overlaid dash pattern when the reference runs along a heat band edge."""
+    pixels = image.load()
+    width = right - left
+    for side in (-1, 1):
+        def backgrounds(x):
+            near = pixels[x, y + side]
+            far = pixels[x, y - side]
+            if near == pixels[x, y + 2 * side] and far == pixels[x, y - 2 * side]:
+                return near, far
+            return None
+
+        signature = None
+        paint = {}
+        covered = edge = 0
+        quarters = set()
+        for palette, xs in groupby(range(left, right), key=backgrounds):
+            xs = list(xs)
+            if palette is None or len(xs) < 12:
+                continue
+            base, other = palette
+            lengths = [(color, sum(1 for _ in span)) for color, span in
+                       groupby(pixels[x, y] for x in xs)]
+            if len(lengths) < 6:
+                continue
+            colors = {color for color, _ in lengths}
+            if len(colors) != 2 or base not in colors:
+                continue
+            ink = (colors - {base}).pop()
+            if max(abs(a - b) for a, b in zip(ink, base)) <= 32:
+                continue
+            # Both partial end runs must fit the same globally phased, equal
+            # dash/gap cadence as the full runs between them. Learn its width.
+            dash = lengths[1][1]
+            first = xs[0] + lengths[0][1]
+            phase = (first if lengths[1][0] == ink else first + dash) % (2 * dash)
+            if (dash < 2 or max(lengths[0][1], lengths[-1][1]) > dash
+                    or any(length != dash for _, length in lengths[1:-1])
+                    or (signature is not None and signature != (dash, phase))
+                    or (base in paint and paint[base] != ink)):
+                break
+            signature = dash, phase
+            paint[base] = ink
+            covered += len(xs)
+            if base != other:
+                edge += len(xs)
+            quarters.update((x - left) * 4 // width for x in xs)
+        else:
+            if covered * 4 < width * 3 or edge * 2 < width or len(quarters) != 4:
+                continue
+            # One translucent stroke must explain the colors on different
+            # heatmap plateaus. A solid, repeating texture is insufficient.
+            transmission = _stroke_transmission(paint)
+            if transmission:
+                dash, phase = signature
+                # Check the last complete dash next to the price rail even if
+                # candles break the long flat plateaus in the final columns.
+                start = right - 1 - (right - 1 - phase) % (2 * dash)
+                if start + dash >= right:
+                    start -= 2 * dash
+                if (start >= left and pixels[start + dash, y] == pixels[start + dash, y + side]
+                        and all(_matches_stroke(pixels[x, y+side], pixels[x, y], paint, transmission)
+                                for x in range(start, start + dash))):
+                    return True
+    return False
+
+
+def _stroke_transmission(paint):
+    pairs = list(paint.items())
+    low, high = 0.0, 1.0
+    varied = False
+    for i, (base, ink) in enumerate(pairs):
+        for previous, prior_ink in pairs[:i]:
+            for a, b, c, d in zip(base, previous, ink, prior_ink):
+                source_delta = a - b
+                stroke_delta = c - d
+                if not source_delta:
+                    if abs(stroke_delta) > 1:
+                        return False
+                    continue
+                # Canvas writes an 8-bit color. The difference of two rounded
+                # samples has at most one native unit of uncertainty.
+                ends = ((stroke_delta - 1) / source_delta, (stroke_delta + 1) / source_delta)
+                low, high = max(low, min(ends)), min(high, max(ends))
+                varied |= abs(source_delta) > 32 and abs(stroke_delta) > 1
+                if low > high:
+                    return False
+    if not varied or low <= 0 or high >= 1:
+        return False
+    # The shared intercept must be a physically possible RGB overlay color.
+    for channel in range(3):
+        for base, ink in pairs:
+            if base[channel]:
+                high = min(high, (ink[channel] + 0.5) / base[channel])
+            if base[channel] < 255:
+                high = min(high, (255.5 - ink[channel]) / (255 - base[channel]))
+    return (low, high) if low <= high else None
+
+
+def _matches_stroke(base, ink, paint, transmission):
+    # The inferred tint must extend to the rail through the different colors
+    # under the final dash. Allow two 8-bit units for the two raster blends.
+    low, high = transmission
+    for previous, prior_ink in paint.items():
+        for a, b, c, d in zip(base, previous, ink, prior_ink):
+            endpoints = (low*(a-b), high*(a-b))
+            if not min(endpoints)-2 <= c-d <= max(endpoints)+2:
+                return False
+    return True
+
+
 def axis_scale(image,box,bounds,marks,*,reference=None,audit=None,sidebar_levels=None):
     def fail(reason):
         if audit is not None:audit['condition']=reason
@@ -115,7 +226,14 @@ def axis_scale(image,box,bounds,marks,*,reference=None,audit=None,sidebar_levels
     line_rows = range(max(top+2,round(center)-2),min(bottom-1,round(center)+3))
     if interval is None:
         if not any(dashed(y) for y in line_rows):
-            return fail('reference_line_missing')
+            # A painted tag and an accurately aligned scale are prerequisites
+            # for this alternative proof of the line; never reinterpret a near miss.
+            edge_rows = [y for y in line_rows if last in candidates and abs(y-center) <= 0.5
+                         and abs(where(last)-y) <= 1 and _band_edge_dashes(image, left, right-2, y)]
+            if len(edge_rows) != 1:
+                return fail('reference_line_missing')
+            if audit is not None:
+                audit['band_edge_line_row'] = edge_rows[0]
     else:
         rows = [y for y in line_rows if dashed(y)]
         if not rows:

@@ -83,6 +83,8 @@ def _numeric_price_receipt(step):
             and isinstance(proof.get('line_rows'),list) and 1<=len(proof['line_rows'])<=5
             and all(type(y) is int and 0<=y<=32768 for y in proof['line_rows'])):
         receipt['rounded_reference_proof'] = {k:proof[k] for k in ('source_rows','interval','line_rows')}
+    if type(step.get('band_edge_line_row')) is int and coordinate(step['band_edge_line_row']):
+        receipt['band_edge_line_row'] = step['band_edge_line_row']
     if isinstance(step.get('reference_candidates'),list):
         receipt['reference_candidates']=[value for value in step['reference_candidates'][:1600] if price(value)]
     if type(step.get('ocr_cache_hit')) is bool:
