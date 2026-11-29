@@ -562,6 +562,8 @@ def _capture_basic_observation(page, symbol, model, timeframe, output, *, guard,
                 def read_axis(phase,frame,chart,plot,labels,phase_side,pointer,phase_surface):
                     reference=phase_side.get('raw_last_price')
                     receipt={}
+                    sample=pointer.get('sample')
+                    key=(tuple(chart),tuple(plot),phase_side['source_time'],sample['latest_time']) if sample else None
                     def verify_motion_epoch():
                         same_document()
                         identity(page,symbol,model,timeframe)
@@ -586,6 +588,14 @@ def _capture_basic_observation(page, symbol, model, timeframe, output, *, guard,
                             if not base_only or not intervention.visual_failure(exc):raise
                             receipt.setdefault('condition',intervention.condition(exc))
                             receipt.setdefault('plot_rect',list(plot))
+                        if result is None and phase=='closing' and key in calibrated_charts:
+                            # The closing identity, column and Market overview were read anew.
+                            # Reuse calibration only for a byte-identical complete source chart.
+                            pixels,prior=calibrated_charts[key]
+                            if (intervention.chart_digest(frame,chart)==pixels and
+                                    (reference is None or number(reference)[0]==number(prior[0])[0])):
+                                result=prior
+                                receipt.update(method='fresh_identical_chart',condition='verified')
                         if result is None and base_only and pointer.get('sample') and phase not in motion_budget:
                             mark=motion.ambiguous_mark(receipt)
                             from modern_map_visual_proof import eligible,prepare_visual_receipt
@@ -607,15 +617,6 @@ def _capture_basic_observation(page, symbol, model, timeframe, output, *, guard,
                                 identity(page,symbol,model,timeframe)
                         if result is None and base_only and pointer.get('sample'):
                             when=pointer['sample']['latest_time']
-                            key=(tuple(chart),tuple(plot),phase_side['source_time'],when)
-                            # Only a previously proved *identical complete chart* can reuse
-                            # its calibration. The closing cursor and source are fresh.
-                            if phase=='closing' and key in calibrated_charts:
-                                pixels,prior_scale=calibrated_charts[key]
-                                if (intervention.chart_digest(frame,chart)==pixels and
-                                        (reference is None or number(reference)[0]==number(prior_scale[0])[0])):
-                                    result=prior_scale
-                                    receipt.update(method='fresh_identical_chart',condition='verified')
                             if result is None and 'vision_dispatched' not in motion_budget:
                                 from modern_map_visual_proof import certify_axis
                                 if receipt.get('native_precision_condition')=='visual_price_precision_affects_rows':
@@ -657,8 +658,6 @@ def _capture_basic_observation(page, symbol, model, timeframe, output, *, guard,
                                 result=assist(phase,'calibrate_axis','reference_price_axis',receipt.get('condition','axis_unverified'),
                                     phase_side,when,evidence,certify,actions={'read_column_value':probe_value},check_column=verify_vision_column)
                                 receipt.update(method='source_corroborated_vision',condition='verified',reference=result[0])
-                                if phase=='opening':
-                                    calibrated_charts[key]=(intervention.chart_digest(frame,chart),result)
                             elif result is None:
                                 emit('stage',dict(name='basic_'+phase+'_visual_intervention',status='skipped',
                                     question='calibrate_axis',vision_question='calibrate_axis',source_time=phase_side['source_time'],
@@ -668,6 +667,8 @@ def _capture_basic_observation(page, symbol, model, timeframe, output, *, guard,
                         emit('stage',dict(name='basic_'+phase+'_price_readout',status='observed' if result else 'failed',
                                           **receipt))
                     require(result is not None,receipt.get('condition','axis_unverified'))
+                    if phase=='opening' and base_only and key and 'vision_dispatched' in motion_budget:
+                        calibrated_charts[key]=(intervention.chart_digest(frame,chart),result)
                     return result,receipt.get('method','dom_canvas')
                 scale,source_method=stage('basic_verified_price_axis',lambda:read_axis(
                     'opening',screen,box,bounds,marks,side,opening_pointer,surface))
