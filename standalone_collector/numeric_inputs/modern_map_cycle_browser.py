@@ -169,7 +169,7 @@ class SharedAccount:
         if self.blocked:
             raise StageFailure(self.blocked)
 
-    async def authenticate(self, page, original):
+    async def authenticate(self, page, original, protected_target):
         from dedicated_map_flow import _authenticate, _record_block
         async with self.renewal:
             self.allowed()
@@ -180,7 +180,7 @@ class SharedAccount:
                     await run_reader(_record_block, self.account, 'auth_gate_after_verification')
                 self.renewed = True
                 with self.observing(page):
-                    await run_reader(_authenticate, self.account, self.context, page)
+                    await run_reader(_authenticate, self.account, self.context, page, protected_target)
             except StageFailure as error:
                 self.blocked = error.code
                 raise
@@ -196,26 +196,38 @@ class SharedAccount:
             _ACCESS.reset(token)
 
     async def _read(self, page, target, output, observe):
-        from dedicated_map_flow import (HARD_BLOCKERS, PROTECTED_PROBE, _checked_action,
+        from dedicated_map_flow import (HARD_BLOCKERS, MapTarget, _checked_action,
             _record_block, open_verified_map, read_selected_map)
         from functools import partial
         self.allowed()
         reader = partial(read_selected_map, base_only=True, observe=observe)
         open_target = partial(open_verified_map, observe=observe)
-        # Checkpoint the restored account on a protected target in the same
-        # tab. No extra navigation or unsolicited second authentication.
+        # Only a completely selected and settled 12H source grants a checkpoint
+        # in the private session. A public range never proves account access.
+        proof_target = MapTarget(target.symbol, target.model, '12H')
         async def select():
             self.allowed()
-            if target == PROTECTED_PROBE and not self.checkpointed:
+            if not self.checkpointed:
                 async with self.renewal:
                     self.allowed()
                     if not self.checkpointed:
                         with self.observing(page):
-                            selection = await run_reader(_checked_action, open_target, page, target)
-                            report_selection(selection)
+                            try:
+                                result = await run_reader(_checked_action, open_target, page, proof_target)
+                            except StageFailure as failure:
+                                # An unreadable auxiliary 12H range says nothing about
+                                # availability of the requested public range.
+                                if proof_target != target and failure.code in (
+                                        'source_map_unavailable', 'source_not_readable', 'source_timeout',
+                                        'source_navigation_changed'):
+                                    self.blocked = 'auth_protected_proof_required'
+                                    raise StageFailure(self.blocked) from failure
+                                raise
                             await run_reader(self.account.checkpoint, self.context)
                         self.checkpointed = True
-                        return
+                        if proof_target == target:
+                            report_selection(result)
+                            return
             selection = await run_reader(_checked_action, open_target, page, target)
             report_selection(selection)
 
@@ -232,8 +244,8 @@ class SharedAccount:
                 except StageFailure as error:
                     if error.code != 'source_login_required':
                         raise
-            just_proved = await self.authenticate(page, original)
-            if not just_proved or target != PROTECTED_PROBE:
+            just_proved = await self.authenticate(page, original, proof_target)
+            if not just_proved or target != proof_target:
                 await select()
             return await run_reader(_checked_action, reader, page, target, output)
         except StageFailure as error:

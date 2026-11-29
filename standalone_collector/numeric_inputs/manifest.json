@@ -31,7 +31,7 @@
     },
     "dedicated_map_flow.py": {
       "path": "numeric_inputs/dedicated_map_flow.py",
-      "sha256": "d8973857d9f8db08b214e83ead69dd1c91890bf5bce609d5f26fd3b81bf94f0a"
+      "sha256": "1e01be13ce5f62a8fd711140e1a1a4e87b41bd486943f850c24c281ca452c8e9"
     },
     "heatmap_hover.py": {
       "path": "heatmap_hover.py",
@@ -67,7 +67,7 @@
     },
     "modern_map_axis_motion.py": {
       "path": "numeric_inputs/modern_map_axis_motion.py",
-      "sha256": "b4ce6a6f4e2c21a24dcd162273197108d2b191b7bc539c5025f2af0d460b5449"
+      "sha256": "5055366b0a923fa957686dd8e50c2b447afdfeb29e79fe6ee31fe3bbaf181245"
     },
     "modern_map_axis_ocr.py": {
       "path": "numeric_inputs/modern_map_axis_ocr.py",
@@ -75,7 +75,7 @@
     },
     "modern_map_basic.py": {
       "path": "numeric_inputs/modern_map_basic.py",
-      "sha256": "63107196a38fc0d930babf79dedc430840b6bf7795c921b296229a809f1c59d3"
+      "sha256": "c4637ff0fb7f716d82766d5012b042a66c1a1cf30a9527707a3cdaef7c7d355a"
     },
     "modern_map_basic_numbers.py": {
       "path": "numeric_inputs/modern_map_basic_numbers.py",
@@ -87,7 +87,7 @@
     },
     "modern_map_checkpoint.py": {
       "path": "numeric_inputs/modern_map_checkpoint.py",
-      "sha256": "a87fd00e668c30ee777f5a19c7c6a886dca129e4159159fe0b16a2a5482c889d"
+      "sha256": "8829255a5e8f41507d4509526639360e5b64d46249742186647eac306116f4a2"
     },
     "modern_map_cursor.py": {
       "path": "numeric_inputs/modern_map_cursor.py",
@@ -95,7 +95,7 @@
     },
     "modern_map_cycle_browser.py": {
       "path": "numeric_inputs/modern_map_cycle_browser.py",
-      "sha256": "1c60ecade71c7a19f937b548ea3a93c7d871e0939c33067da0eeab48f250da55"
+      "sha256": "2da1ea2c52a4c77f2bcdf892da94c1019de052f8f15e5511ae07f7a0b2db3198"
     },
     "modern_map_evidence.py": {
       "path": "numeric_inputs/modern_map_evidence.py",
@@ -111,7 +111,7 @@
     },
     "modern_map_reader.py": {
       "path": "numeric_inputs/modern_map_reader.py",
-      "sha256": "816a3a938398fc1a269d9f7616aaad552282c6dcbeebdc3ffd00e27609cdaf6b"
+      "sha256": "e9d0f8060da67240caf962b82abcdf95a90e6e43d7f1c865d59933a6e9ea44b8"
     },
     "modern_map_surface.py": {
       "path": "numeric_inputs/modern_map_surface.py",
@@ -125,13 +125,17 @@
       "path": "numeric_inputs/modern_map_tooltip.py",
       "sha256": "8f30840d157c865bf21add033a20b0e94039be330609a2d24b8d227e115617cc"
     },
+    "modern_map_vision.py": {
+      "path": "numeric_inputs/modern_map_vision.py",
+      "sha256": "5d76be2dc6e00a457f8dbfcb50a76fc03579364debf9d46952bf3465b59d7719"
+    },
     "price_detail_input.py": {
       "path": "runtime/price_detail_input.py",
       "sha256": "03d0577f996aa05bfade8f61c8cf3b8cf83a3dd40de3442d3cb13f58fed88655"
     },
     "scoped_dispatch.py": {
       "path": "numeric_inputs/scoped_dispatch.py",
-      "sha256": "07ff2e3e0b78866fab7ba521cfb48c2e1c739d9c186047d85d85d495b583b968"
+      "sha256": "50a433b5145787bbab10a80f61ad6c3e397d8cdfc527f1e1de27dc2928434133"
     },
     "session_capture.py": {
       "path": "numeric_inputs/session_capture.py",

@@ -193,11 +193,11 @@ def _observation_receipts(stages):
                     motion[key] = step[key]
             if isinstance(step.get('column_time'), str) and re.fullmatch(iso_utc,step['column_time']):
                 motion['column_time'] = step['column_time']
-            for key in ('off_source','last_step','stationary_tag_proof'):
+            for key in ('off_source','last_step','stationary_tag_proof','vision_status'):
                 if isinstance(step.get(key), str) and re.fullmatch('[a-z][a-z0-9_]{0,40}', step[key]):
                     motion[key]=step[key]
             for key in ('captures','ocr_calls','ocr_elapsed_ms','elapsed_ms','screenshots','screenshot_ms',
-                        'pointer_wait_ms','acquire_ms','decode_ms','decode_reserve_ms'):
+                        'pointer_wait_ms','acquire_ms','decode_ms','decode_reserve_ms','vision_elapsed_ms'):
                 if type(step.get(key)) in (int,float) and 0 <= step[key] <= 3600000:
                     motion[key] = step[key]
             for key in ('reference','cursor_values'):

@@ -419,8 +419,14 @@ def _capture_basic_observation(page, symbol, model, timeframe, output, *, guard,
                                     now=current_side.get('raw_last_price')
                                     require(then==now or (then and now and number(then)[0]==number(now)[0]),
                                             'motion_explicit_reference_changed')
+                                def verify_vision_column():
+                                    expected=datetime.fromisoformat(pointer['sample']['latest_time'])
+                                    displayed_column(page,chart,plot,expected,same_document,emit,base_only=True,
+                                        period=phase_side['raw_column_period'],timeframe=timeframe,
+                                        source_update=datetime.fromisoformat(phase_side['source_time']))
                                 result=motion.resolve(page,frame,chart,plot,labels,reference,pointer['sample'],
-                                                      ocr_cache,receipt,mark,phase,same_document,emit,verify_epoch=verify_motion_epoch)
+                                                      ocr_cache,receipt,mark,phase,same_document,emit,verify_epoch=verify_motion_epoch,
+                                                      verify_vision_column=verify_vision_column)
                                 same_document()
                                 identity(page,symbol,model,timeframe)
                     finally:

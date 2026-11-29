@@ -34,7 +34,7 @@ PICK = """SELECT a.id,a.fixed_cycle_id,a.fixed_worker_guard AS guard,
         AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))
     AND EXISTS (SELECT 1 FROM public.ai_collection_bridge_jobs q WHERE q.fixed_cycle_id=a.fixed_cycle_id
         AND q.status IN ('queued','running')
-        AND (q.status='running' OR q.followup_of IS NOT NULL OR q.symbol='BTC' AND q.heatmap_model=1 AND q.timeframe='12H'
+        AND (q.status='running' OR q.followup_targets IS NOT NULL OR q.symbol='BTC' AND q.heatmap_model=1 AND q.timeframe='12H'
             OR q.created_at<clock_timestamp()-interval '350 seconds' OR EXISTS (
                 SELECT 1 FROM public.ai_collection_bridge_jobs h WHERE h.fixed_cycle_id=q.fixed_cycle_id
                 AND h.symbol='BTC' AND h.heatmap_model=1 AND h.timeframe='12H' AND h.status IN ('ready','failed')))

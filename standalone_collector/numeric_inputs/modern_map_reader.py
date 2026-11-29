@@ -422,6 +422,7 @@ def open_verified_map(page, symbol, model, timeframe, *, guard=None, observe=Non
         current_model = 1
     entry = map_url(symbol, current_model or 1)
     trace = dict(expected_url=wanted, expected_model=model, expected_symbol=symbol, expected_range=timeframe)
+    observed_mismatch = None
     def check_route(allowed):
         url = page.url
         trace['observed_url'] = _route_observed(url)
@@ -431,6 +432,8 @@ def open_verified_map(page, symbol, model, timeframe, *, guard=None, observe=Non
             raise StageFailure('source_navigation_changed')
 
     def sample(current_model, expected_range, *, requested):
+        nonlocal observed_mismatch
+        observed_mismatch = None
         url = map_url(symbol, current_model)
         check_route((entry, wanted))
         if page.url != url:
@@ -440,10 +443,17 @@ def open_verified_map(page, symbol, model, timeframe, *, guard=None, observe=Non
         trace['selected_model'] = active
         trace['mode_coin'] = bool(choice(page, 'Coin'))
         trace['loading'] = bool(visible(page.get_by_text(re.compile(r'^Loading(?:…|\.\.\.)?$', re.I))))
-        if active != current_model or not trace['mode_coin'] or trace['loading']:
+        if trace['loading']:
             return None
-        check(visible(page.get_by_text(re.compile('^'+re.escape(symbol)+r' Liquidation Heatmap$',re.I))))
-        symbol_control(page,symbol)
+        if active != current_model or not trace['mode_coin']:
+            observed_mismatch = 'map_model_unverified' if active != current_model else 'map_coin_mode_unverified'
+            return None
+        try:
+            check(visible(page.get_by_text(re.compile('^'+re.escape(symbol)+r' Liquidation Heatmap$',re.I))))
+            symbol_control(page,symbol)
+        except StageFailure:
+            observed_mismatch = 'map_symbol_unverified'
+            raise
         trace['observed_symbol'] = symbol
         control = option_control(page, 'Range')
         try:
@@ -453,6 +463,7 @@ def open_verified_map(page, symbol, model, timeframe, *, guard=None, observe=Non
         selected = next((k for k in BASIC_RANGES if range_matches(k, text)), None)
         trace['observed_range'] = selected
         if expected_range and selected != expected_range:
+            observed_mismatch = 'map_range_unverified'
             return None
         if requested and guard:
             guard()
@@ -568,6 +579,8 @@ def open_verified_map(page, symbol, model, timeframe, *, guard=None, observe=Non
             note_protected_map_ready(page)
         return dict(result, range_selection=selection)
     except Exception as error:
+        if observed_mismatch and getattr(error, 'code', None) in ('source_timeout','source_not_readable') and not getattr(error, 'basic_reason', None):
+            error.basic_reason = observed_mismatch
         if observe:
             try:
                 trace['observed_url'] = _route_observed(page.url)

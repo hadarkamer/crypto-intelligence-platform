@@ -1,6 +1,6 @@
 """Drain the existing CoinGlass ledger under one account owner and a bounded set of tabs."""
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from contextvars import ContextVar
 import json
 import os
@@ -66,7 +66,7 @@ def next_claim(conn, guard, *, symbols=None, model=None, timeframe=None, cycle_i
             AND q.fixed_cycle_id IS NOT NULL
             AND q.symbol=ANY(%s) AND q.heatmap_model BETWEEN %s AND %s AND q.timeframe=ANY(%s)
             AND (%s::uuid IS NULL OR q.fixed_cycle_id=%s::uuid)
-            AND (NOT %s OR {SCOPE_OPEN} AND (q.followup_of IS NOT NULL OR q.symbol='BTC' AND q.heatmap_model=1 AND q.timeframe='12H' OR EXISTS (
+            AND (NOT %s OR {SCOPE_OPEN} AND (q.followup_targets IS NOT NULL OR q.symbol='BTC' AND q.heatmap_model=1 AND q.timeframe='12H' OR EXISTS (
                     SELECT 1 FROM public.ai_collection_bridge_evidence e WHERE e.job_id=q.id
                     AND e.image_png IS NOT NULL AND e.diagnostic ? 'measured_btc_v1')))
             AND (NOT %s OR NOT EXISTS (SELECT 1 FROM public.ai_collection_bridge_jobs legacy
@@ -75,7 +75,7 @@ def next_claim(conn, guard, *, symbols=None, model=None, timeframe=None, cycle_i
             AND NOT EXISTS (SELECT 1 FROM public.ai_collection_bridge_jobs r WHERE r.status='running'
                 AND (r.fixed_cycle_id IS NULL OR {not_stopped('r')})
                 AND (r.symbol,r.heatmap_model,r.timeframe)=(q.symbol,q.heatmap_model,q.timeframe))
-            ORDER BY CASE WHEN q.followup_of IS NOT NULL AND q.fixed_cycle_id=%s::uuid THEN
+            ORDER BY CASE WHEN q.followup_targets IS NOT NULL AND q.fixed_cycle_id=%s::uuid THEN
                        array_position(q.followup_targets,concat_ws(':',q.symbol,q.heatmap_model,q.timeframe)) END,
                      q.created_at,q.id FOR UPDATE OF q SKIP LOCKED LIMIT 1) RETURNING *""",
             (active_basic_symbols() if symbols is None else list(symbols),
@@ -90,7 +90,6 @@ class DispatchBusy(Exception):
 def first_claim(store, fixed_symbols=(), *, cycle_id=None, token=None, report_busy=False, report=None):
     """Use the existing advisory owner and stale-job policy for the numerical maps."""
     from collection_bridge import WORK_LOCK
-    from contextlib import nullcontext
     from symbol_jobs import BASIC_RANGES, active_basic_symbols
     conn = store.connect()
     try:
@@ -126,7 +125,7 @@ def first_claim(store, fixed_symbols=(), *, cycle_id=None, token=None, report_bu
                 AND (%s::uuid IS NULL OR q.fixed_cycle_id=%s::uuid) AND {SCOPE_OPEN}
                 AND NOT EXISTS (SELECT 1 FROM public.ai_collection_bridge_evidence e WHERE e.job_id=q.id
                     AND e.image_png IS NOT NULL AND e.diagnostic ? 'measured_btc_v1')
-                AND (q.status='running' OR q.followup_of IS NULL AND (EXISTS (SELECT 1 FROM public.ai_collection_bridge_jobs h
+                AND (q.status='running' OR q.followup_targets IS NULL AND (EXISTS (SELECT 1 FROM public.ai_collection_bridge_jobs h
                     WHERE h.fixed_cycle_id=q.fixed_cycle_id AND h.symbol='BTC' AND h.heatmap_model=1
                     AND h.timeframe='12H' AND (h.status IN ('ready','failed') OR h.started_at IS NOT NULL))
                     OR q.created_at < clock_timestamp()-%s*interval '1 second' AND NOT EXISTS (
@@ -242,13 +241,38 @@ def attach_blocked_job(owner, row, code):
     return code
 
 
+def account_block(code):
+    return code.startswith('auth_') or code in ('source_login_required', 'source_rate_limited')
+
+
+def close_blocked_queue(conn, guard, cycle_id, code):
+    """Terminate already queued jobs together, preserving any committed source for recovery."""
+    from dedicated_auth_state import INCIDENTS, JOBS, OPEN
+    from session_state import SLOT
+    if not account_block(code):
+        return
+    with guard, conn.transaction():
+        require_owner(conn)
+        affected = conn.execute("""UPDATE public.ai_collection_bridge_jobs j SET status='failed',
+                finished_at=clock_timestamp(),error_code=%s WHERE j.fixed_cycle_id=%s AND j.status='queued'
+                AND NOT EXISTS (SELECT 1 FROM public.ai_collection_bridge_evidence e WHERE e.job_id=j.id
+                AND e.image_png IS NOT NULL AND e.diagnostic ? 'measured_btc_v1') RETURNING j.id""",
+                (code,cycle_id)).fetchall()
+        if affected and code != 'source_rate_limited':
+            conn.execute(f"""INSERT INTO {JOBS}(job_id,incident_id)
+                SELECT affected.id,i.id FROM unnest(%s::uuid[]) AS affected(id) CROSS JOIN {INCIDENTS} i
+                WHERE i.slot=%s AND {OPEN}
+                ON CONFLICT(job_id) DO UPDATE SET incident_id=EXCLUDED.incident_id""",
+                ([r['id'] for r in affected],SLOT))
+
+
 class QueueDrain:
     def __init__(self, store, held, row, root, width, fixed_symbols=(), report=None):
         self.report=report
         self.store, self.held, self.root = store, held, root
         self.first, self.width, self.count = row, width, 0
         self.cycle_id = row.get('fixed_cycle_id')
-        self.followup_targets = row.get('followup_targets') if row.get('followup_of') else None
+        self.followup_targets = row.get('followup_targets')
         self.receipt_recovery = bool(row.get('receipt_recovery'))
         self.fixed_symbols = fixed_symbols if self.cycle_id and not self.receipt_recovery else ()
         self.run_timeout = None
@@ -396,6 +420,10 @@ class QueueDrain:
             if not line:
                 raise EOFError('cycle_channel_closed')
             op,value = json.loads(line)
+            if op=='vision':
+                from modern_map_vision import answer_lane
+                await answer_lane(reader,writer,row,value)
+                continue
             if op=='retire':
                 error = EOFError('cycle_tab_retired')
                 error.code = value if value in CODES else 'source_capture_failed'
@@ -482,10 +510,11 @@ class QueueDrain:
                 metrics['elapsed_ms'] = round((monotonic()-started)*1000)
                 _MAP_METRICS.reset(token)
                 print('COINGLASS_CYCLE_MAP '+json.dumps(metrics,separators=(',',':')),flush=True)
-            if self.fixed_symbols and (metrics['outcome'].startswith('auth_') or metrics['outcome'] in (
-                    'source_login_required','source_rate_limited','evidence_store_failed','state_store_failed',
-                    'session_conflict','session_snapshot_failed','session_transport_failed')):
+            if self.fixed_symbols and (account_block(metrics['outcome']) or metrics['outcome'] in (
+                    'evidence_store_failed','state_store_failed','session_conflict','session_snapshot_failed',
+                    'session_transport_failed')):
                 self.closed = True
+                await self.sql(close_blocked_queue,self.held,self.owner.connection_guard,self.cycle_id,metrics['outcome'])
             if lane_broken:
                 # Retire this pipe: unread replies from the failed job cannot
                 # be attributed to another job. The other tabs keep draining.
@@ -534,6 +563,7 @@ async def run_scoped_cycle(store, cycle_id=None, token=None, report=None):
             if state['code'] != 'ready':
                 code = state['code'] if state['code'] in ('source_login_required','source_rate_limited') else 'interrupted'
                 await asyncio.to_thread(finish_claim,store,row,None,None,code)
+                await asyncio.to_thread(close_blocked_queue,held,nullcontext(),row['fixed_cycle_id'],code)
                 return code
         with tempfile.TemporaryDirectory(prefix='coinglass-cycle-') as tmp:
             await QueueDrain(store,held,row,Path(tmp),width,fixed_symbols,report=report).run()

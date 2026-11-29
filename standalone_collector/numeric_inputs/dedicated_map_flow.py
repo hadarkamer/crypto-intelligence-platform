@@ -147,7 +147,9 @@ def _record_block(session, code, error=None):
     raise StageFailure(_settle(session, incident, code))
 
 
-def _authenticate(session, context, page):
+def _authenticate(session, context, page, protected_target=PROTECTED_PROBE):
+    if protected_target.timeframe != '12H':
+        raise ValueError('expected_protected_timeframe')
     deadline = monotonic() + LOGIN_BUDGET_SECONDS
     for attempt in range(2):
         incident = _start(session)
@@ -164,7 +166,7 @@ def _authenticate(session, context, page):
             # Even if the submit response was lost, observe the map before
             # deciding anything. A public 24H chart cannot verify an account.
             try:
-                _map_action(session, partial(open_verified_map, reset_to_entry=True), page, PROTECTED_PROBE)
+                _map_action(session, partial(open_verified_map, reset_to_entry=True), page, protected_target)
             except Exception as error:
                 code = getattr(error, 'code', None)
                 reason = code if code in HARD_BLOCKERS else 'auth_unconfirmed'

@@ -230,23 +230,78 @@ def _glyph_overlaps_band(word, restored, word_top, band):
     return False
 
 
-def _stationary_ink(original, hover, cuts):
-    """Only accept darkening that preserves the light tag and glyph contours at every pixel.
+def _stationary_ink(original, hover, cuts, witness=None):
+    """Prove the same fixed print underneath the tooltip shadow.
 
     The three thresholds come from the clean tag's own ink/background range, never
-    from a currency or a permissible price difference. All three nested silhouettes
-    (including punctuation, digit holes and their positions) must be identical.
+    from a currency or a permissible price difference.
     """
     with ImageChops.subtract(hover,original) as brightened:
         if brightened.getbbox():
             return False
     with original.convert('L') as left, hover.convert('L') as right:
-        for cut in cuts:
+        core_visible=False
+        for index,cut in enumerate(cuts):
             lut=[255 if v>=cut else 0 for v in range(256)]
             with left.point(lut) as ma, right.point(lut) as mb:
                 if ma.tobytes()!=mb.tobytes():
-                    return False
+                    # A shadow may change antialiasing at a contour threshold.
+                    # The darkest ink's silhouette must still match exactly.
+                    if not core_visible or not _corner_shadow(original, hover):
+                        return False
+                    if witness is not None:
+                        witness['stationary_tag_proof']='neutral_corner_shadow'
+                    return True
+                if index==0:
+                    core_visible=ma.getextrema()==(0,255)
     return True
+
+
+def _corner_shadow(clean, shaded):
+    """Require one neutral shadow fading to an intact edge across the entire RGB patch.
+
+    For each pixel derive the allowed interval of light transmission common to all its
+    RGB channels (the same one-raster-unit compositing bound used for an adjacent tick).
+    A shadow over the edge of the axis has to fade horizontally; a tooltip corner can
+    also vary vertically. Propagate the lower bounds through both dimensions to prove
+    that ONE monotone transmission field explains every stroke and its surroundings.
+    """
+    w,h=clean.size
+    source,changed=clean.load(),shaded.load()
+    for side in (0,w-1):
+        if not all(source[side,y]==changed[side,y] for y in range(h)):
+            continue
+        cols=range(w) if side==w-1 else range(w-1,-1,-1)
+        intervals=[]
+        for y in range(h):
+            row=[]
+            for x in cols:
+                lo,hi=0.,1.
+                for old,new in zip(source[x,y],changed[x,y]):
+                    if new>old:
+                        return False
+                    if old:
+                        lo=max(lo,(new-1)/old)
+                        hi=min(hi,(new+1)/old)
+                if lo>hi:
+                    return False
+                row.append((lo,hi))
+            intervals.append(row)
+        for rows in (intervals,reversed(intervals)):
+            previous=[0.]*w
+            for row in rows:
+                level=0.
+                for i,(lo,hi) in enumerate(row):
+                    level=max(level,previous[i],lo)
+                    if level>hi:
+                        break
+                    previous[i]=level
+                else:
+                    continue
+                break
+            else:
+                return True
+    return False
 
 
 def _same_tick_under_shadow(off, peer, rect):
@@ -360,13 +415,13 @@ def _roles(frames, clip, right, tag_band, source, cache, metrics):
         for state in ('y1','y2'):
             with frames[state]['image'].crop(tag_rect) as other:
                 identical=printed.tobytes()==other.tobytes()
-                if identical or dark<light and _stationary_ink(printed,other,cuts):
+                if identical or dark<light and _stationary_ink(printed,other,cuts,metrics):
                     need(tag(state)==reference,'motion_stationary_tag_disagrees')
                     visible.append(state)
                     if not identical:
                         shaded[state]=cuts
     need(visible,'motion_tag_not_visible_twice')
-    metrics['stationary_tag_proof']='same_ink_contours' if shaded else 'identical_pixels'
+    metrics.setdefault('stationary_tag_proof','same_ink_contours' if shaded else 'identical_pixels')
     w1=_moving_value(frames,'y1','y2',clip,(lo,hi),'y1' not in visible,shaded.get('y2'))
     w2=_moving_value(frames,'y2','y1',clip,(lo,hi),'y2' not in visible,shaded.get('y1'))
     need(w1.top+w1.height<=w2.top or w2.top+w2.height<=w1.top,'motion_positions_overlap')
@@ -388,7 +443,45 @@ def _roles(frames, clip, right, tag_band, source, cache, metrics):
     return reference,w1,w2
 
 
-def resolve(page,frame,box,bounds,labels,reference,sample,cache,receipt,mark,phase,guard,emit,*,verify_epoch=None):
+def _corroborate_roles(reply,frames,clip,tag_band,explicit_price):
+    """A proposed transcription may resolve a role only with an independent same-map price
+    and native labels appearing at each cursor height and absent at that height elsewhere.
+    The caller still checks the original mark, complete price scale and closing observation.
+    """
+    need(isinstance(reply,dict) and reply.get('status')=='assigned','vision_role_unverified')
+    roles=reply.get('roles') or {}
+    price=roles.get('fixed_tag')
+    candidates=[price,roles.get('at_first'),roles.get('at_second')]
+    need(all(isinstance(s,str) and len(s)<=32 and re.fullmatch(PRICE,s) for s in candidates),
+         'vision_role_unverified')
+    vals=[number(s)[0] for s in candidates]
+    need(explicit_price is not None and vals[0]==number(explicit_price)[0] and len(set(vals))==3,
+         'vision_reference_unconfirmed')
+    top=clip[1]
+    def at_band(state):
+        return [w for w in frames[state]['words'] if tag_band[0]<=top+w.mark[2]<=tag_band[1]
+                and number(w.text)[0]==vals[0]]
+    need(len(at_band('off'))==1 and any(len(at_band(st))==1 for st in ('y1','y2')),
+         'vision_reference_unconfirmed')
+    words=[]
+    for i,(state,peer) in enumerate((('y1','y2'),('y2','y1')),1):
+        frame=frames[state]
+        py=frame['point'][1]-top
+        matches=[w for w in frame['words'] if w.top<=py<w.top+w.height and number(w.text)[0]==vals[i]
+                 and any(m['text']==w.text and w.top<=m['y']-top<w.top+w.height for m in frame['marks'])]
+        need(len(matches)==1,'vision_cursor_unconfirmed')
+        word=matches[0]
+        need(not any(w.text==word.text and w.top<=py<w.top+w.height for st in (peer,'off')
+                     for w in frames[st]['words']), 'vision_cursor_unconfirmed')
+        words.append(word)
+    a,b=words
+    delta=frames['y2']['point'][1]-frames['y1']['point'][1]
+    need(delta != 0 and (vals[2]<vals[1])==(delta>0) and abs(b.mark[2]-a.mark[2]-delta)<=min(a.height,b.height)/2
+         and (a.top+a.height<=b.top or b.top+b.height<=a.top),'vision_cursor_unconfirmed')
+    return price,a,b
+
+
+def resolve(page,frame,box,bounds,labels,reference,sample,cache,receipt,mark,phase,guard,emit,*,verify_epoch=None,verify_vision_column=None):
     """Keep all original axis checks, removing only the mark demonstrably moving with the pointer."""
     started=time.monotonic()
     audit=dict(name='basic_'+phase+'_axis_motion',status='failed',initial_condition=receipt['condition'],
@@ -396,7 +489,9 @@ def resolve(page,frame,box,bounds,labels,reference,sample,cache,receipt,mark,pha
                pointer_wait_ms=0,acquire_ms=0,decode_ms=0,screenshot_ms=0,screenshots=0)
     frames={}
     try:
-        with ui.map_access_budget(ui.limited_timeout(1000*TIMEOUT)/1000), ExitStack() as stack:
+        with ExitStack() as stack:
+            local_deadline=stack.enter_context(ExitStack())
+            local_deadline.enter_context(ui.map_access_budget(ui.limited_timeout(1000*TIMEOUT)/1000))
             guard()
             # Two new price strips require two decodes. Reserve their observed cost
             # (at least one second for each invocation on the one-core service) within
@@ -415,7 +510,37 @@ def resolve(page,frame,box,bounds,labels,reference,sample,cache,receipt,mark,pha
                 ui.limited_timeout(1)
             audit['last_step']='decode'
             with _timed(audit,'decode_ms'):
-                price,w1,w2=_roles(frames,clip,bounds[2],receipt['tag_bands'][0],frame,cache,audit)
+                try:
+                    price,w1,w2=_roles(frames,clip,bounds[2],receipt['tag_bands'][0],frame,cache,audit)
+                except UnverifiedMotion as first:
+                    advisor=getattr(page,'__dict__',{}).get('price_role_advisor')
+                    if not advisor or not verify_epoch or not verify_vision_column or str(first) not in (
+                            'motion_tag_not_unique','motion_tag_not_visible_twice',
+                            'moving_text_unverified_y1','moving_text_unverified_y2'):
+                        raise
+                    from modern_map_vision import frame_payload
+                    evidence=frame_payload(frames,phase,sample['latest_time'])
+                    if not evidence:
+                        raise
+                    verify_epoch()
+                    # Provider wait runs outside the local decode allowance; the job's
+                    # outer deadline still applies. The pointer scope ended in _acquire.
+                    remaining_local=ui.limited_timeout(1000*TIMEOUT)
+                    local_deadline.close()
+                    with _timed(audit,'vision_elapsed_ms'):
+                        reply=advisor(evidence)
+                    local_deadline.enter_context(ui.map_access_budget(ui.limited_timeout(remaining_local)/1000))
+                    audit['vision_status']=reply.get('status','incomplete_reply')
+                    if audit['vision_status']!='assigned':
+                        raise first
+                    verify_epoch()
+                    try:
+                        price,w1,w2=_corroborate_roles(reply,frames,clip,receipt['tag_bands'][0],reference)
+                    except UnverifiedMotion as validation:
+                        audit['vision_status']=str(validation)
+                        raise first
+                    verify_vision_column()
+                    audit['stationary_tag_proof']='direct_source_and_cursor_movement'
                 audit.update(reference=price,cursor_values=[w1.text,w2.text])
                 need(number(mark[0])[0]==number(w1.text)[0], 'motion_original_mark_disagrees')
                 # Prove that the actual sampled text belongs to this axis label, not another

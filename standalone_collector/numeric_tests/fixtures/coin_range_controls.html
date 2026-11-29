@@ -1,0 +1,47 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Coin range controls</title>
+<style>body{font:14px sans-serif}ul{display:flex;gap:1rem;list-style:none;padding:0}.selected{font-weight:bold}canvas{display:block}</style>
+<h1></h1>
+<ul><li class="selected"><span>Model 1</span></li><li><span>Model 2</span></li><li><span>Model 3</span></li></ul>
+<ul><li><span>Pair</span></li><li class="selected"><span>Coin</span></li></ul><button aria-label="Coin" id="asset"></button>
+<div><span>Range</span> <button role="combobox" id="range" data-value="24h">24 hour</button>
+  <div role="listbox" hidden id="options">
+    <button role="option" data-value="12h">12H</button>
+    <button role="option" data-value="24h">24 hour</button>
+    <button role="option" data-value="48h">48 hour</button>
+  </div>
+</div>
+<canvas width="620" height="250"></canvas>
+<h2>Market overview</h2>
+<div><span>Open liquidation levels (total)</span> 100M</div>
+<div><span>Longs (below price)</span> 40M</div><div><span>Shorts (above price)</span> 60M</div>
+<div><span>Price step / column period</span> 1 / 5m</div>
+<div data-lv>100</div><span id="updated"></span>
+<script>
+const symbol=location.pathname.split('/').pop();
+document.querySelector('h1').textContent=symbol+' Liquidation Heatmap';
+const asset=document.querySelector('#asset');
+asset.textContent=symbol;
+document.querySelector('#updated').textContent='Updated '+new Date().toISOString().slice(11,16);
+const range=document.querySelector('#range'), options=document.querySelector('#options');
+const chart=document.querySelector('canvas'), ctx=chart.getContext('2d');
+function draw(hours){
+  for(let y=0;y<chart.height;y++){
+    const band=(Math.floor(y/8)%8)*23;
+    ctx.fillStyle=hours==='12h'?`rgb(20, ${band+32}, 210)`:
+      hours==='24h'?`rgb(230, ${band+30}, 10)`:`rgb(${band+30}, 220, 15)`;
+    ctx.fillRect(0,y,chart.width,1);
+  }
+  chart.dataset.drawn=hours;
+}
+range.onclick=()=>{options.hidden=false};
+for(const option of options.children){
+  option.onclick=()=>{
+    range.textContent=option.textContent;
+    range.dataset.value=option.dataset.value;
+    options.hidden=true;
+    // Realistic race: the trigger can change while the old canvas is still visible.
+    setTimeout(()=>draw(option.dataset.value),180);
+  };
+}
+draw(range.dataset.value);
+</script></html>

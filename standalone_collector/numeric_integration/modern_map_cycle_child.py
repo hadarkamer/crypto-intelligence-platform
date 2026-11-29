@@ -29,7 +29,7 @@ async def read(stream):
     return json.loads(line)
 
 
-async def lane(reader, writer, context, account, directory, index=0, first_observation=None):
+async def lane(reader, writer, context, account, directory, index=0):
     """A tab is reused only after its own job is closed and independently acknowledged."""
     from dedicated_map_flow import MapTarget
     from modern_map_basic_numbers import basic_target, coin_map_url
@@ -56,8 +56,17 @@ async def lane(reader, writer, context, account, directory, index=0, first_obser
                 await write(writer, ['save', action.decode('ascii')])
                 if (await read(reader)) != 'committed':
                     raise StageFailure('evidence_store_failed')
+            vision_requested = False
+            def ask_price_roles(evidence):
+                nonlocal vision_requested
+                if vision_requested:
+                    return {'status':'already_reserved_or_budget_exhausted'}
+                vision_requested=True
+                from modern_map_vision import ask_parent
+                return wait(ask_parent(reader,writer,evidence))
             def capture(s, m, t, image, *, observe, base_only):
                 assert base_only
+                page.price_role_advisor=ask_price_roles
                 def market_event(kind, data):
                     nonlocal reading, failure_stage, same_document_after_failure
                     if kind == 'observation_restart':
@@ -82,9 +91,6 @@ async def lane(reader, writer, context, account, directory, index=0, first_obser
                             if name == 'basic_identity_start':
                                 reading = True
                                 source_event('read_start')
-                                if (first_observation is not None and account.checkpointed
-                                        and (s,m,t)==('BTC',1,'12H')):
-                                    first_observation.set()
                             elif name == 'read_market_overview' and reading:
                                 source_event('overview_read')
                             elif name == 'basic_end_observation' and reading:
@@ -96,10 +102,6 @@ async def lane(reader, writer, context, account, directory, index=0, first_obser
             retire = False
             try:
                 async with asyncio.timeout(MAP_TIMEOUT):
-                    if trace_source and symbol=='ETH' and first_observation is not None:
-                        await first_observation.wait()
-                        if not account.checkpointed:
-                            raise StageFailure('source_login_required')
                     account.allowed()
                     if not context.raw.browser.is_connected():
                         raise StageFailure('source_capture_failed')
@@ -154,8 +156,6 @@ async def lane(reader, writer, context, account, directory, index=0, first_obser
                     page = None
                 if not context.raw.browser.is_connected():
                     retire = True
-            if first_observation is not None and (symbol,model,timeframe)==('BTC',1,'12H'):
-                first_observation.set()
             await write(writer, ['retire' if retire else 'done', error])
             if retire:
                 return
@@ -215,10 +215,9 @@ async def serve(folder, fds):
             context = ReaderPageAPI(raw, cache)
             cache[raw] = context
             account = SharedAccount(context, session)
-            first_observation = asyncio.Event()
             async with asyncio.TaskGroup() as group:
                 for index,(reader, writer) in enumerate(streams):
-                    group.create_task(lane(reader,writer,context,account,folder,index,first_observation))
+                    group.create_task(lane(reader,writer,context,account,folder,index))
         finally:
             await run_reader(session.finish,context)
 

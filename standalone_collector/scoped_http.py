@@ -33,7 +33,8 @@ async def capabilities(request, active, store_ready):
                  account.get('code') == 'map_in_progress' and account.get('active_fixed_cycle') is True)
     result = {'ok': bool(ready), 'fixed_cycle_id_supported': bool(ready)}
     if ready:
-        result.update(fixed_followup_supported=True,supported_models=MODELS,supported_timeframes=TIMEFRAMES,
+        result.update(fixed_followup_supported=True,requested_targets_supported=True,
+                      supported_models=MODELS,supported_timeframes=TIMEFRAMES,
                       supported_symbols=SYMBOLS, numeric_reader='coinglass.basic.v1',
                       acceptance='verified_basic', worker_concurrency=2,
                       basic_profiles={'mode':'Coin','reader':'coinglass.basic.v1','symbols':SYMBOLS,
@@ -74,7 +75,7 @@ def earlier_fixed_head(c):
     row = c.execute(f"""SELECT fixed_cycle_id IS NOT NULL AS paired
         FROM public.ai_collection_bridge_jobs q
         WHERE q.status='queued' AND (q.fixed_cycle_id IS NULL OR ({SCOPE_OPEN} AND (
-            (q.followup_of IS NOT NULL OR q.symbol='BTC' AND q.heatmap_model=1 AND q.timeframe='12H') {has_source})))
+            (q.followup_targets IS NOT NULL OR q.symbol='BTC' AND q.heatmap_model=1 AND q.timeframe='12H') {has_source})))
         ORDER BY created_at,id LIMIT 1""").fetchone()
     return bool(row and row['paired'])
 
@@ -82,7 +83,7 @@ def earlier_fixed_head(c):
 def validated_identity(store, body):
     from collection_bridge import BridgeError
     fields = {'fixed_cycle_id','request_id','symbol','attempt','timeframe'}
-    if set(body) not in (fields, fields | {'followup_of','followup_targets'}):
+    if set(body) not in (fields, fields | {'followup_of','followup_targets'}, fields | {'requested_targets'}):
         raise BridgeError('invalid_request','Invalid fixed-cycle fields')
     try:
         cycle = UUID(body['fixed_cycle_id'])
@@ -95,7 +96,8 @@ def validated_identity(store, body):
     if (symbol not in SYMBOLS or tf not in TIMEFRAMES or type(body['attempt']) is not int
             or body['attempt'] != 1 or store.heatmap_model not in MODELS):
         raise BridgeError('invalid_fixed_cycle','Unsupported map or attempt')
-    parent, targets = None, None
+    parent = None
+    targets = body.get('requested_targets')
     if 'followup_of' in body:
         try:
             parent = UUID(body['followup_of'])
@@ -104,11 +106,12 @@ def validated_identity(store, body):
         except (ValueError, TypeError, AttributeError):
             raise BridgeError('invalid_fixed_cycle','Invalid original cycle') from None
         targets = body['followup_targets']
+    if 'followup_targets' in body or 'requested_targets' in body:
         universe = [f'{coin}:{model}:{interval}' for coin in SYMBOLS for model in MODELS for interval in TIMEFRAMES]
         if (not isinstance(targets,list) or not 1 <= len(targets) <= len(universe)
                 or any(not isinstance(key,str) or key not in universe for key in targets)
                 or len(set(targets)) != len(targets) or f'{symbol}:{store.heatmap_model}:{tf}' not in targets):
-            raise BridgeError('invalid_fixed_cycle','Invalid follow-up target manifest')
+            raise BridgeError('invalid_fixed_cycle','Invalid target manifest')
         targets = [key for key in universe if key in targets]
     return cycle,rid,symbol,tf,parent,targets
 
@@ -238,7 +241,7 @@ def insert(store, identity):
             raise BridgeError('map_in_progress','This map already has an active cycle',409)
         if parent:
             if c.execute("""SELECT 1 FROM public.ai_collection_bridge_jobs WHERE fixed_cycle_id=%s
-                    AND followup_of IS NOT NULL LIMIT 1""",(parent,)).fetchone():
+                    AND followup_targets IS NOT NULL LIMIT 1""",(parent,)).fetchone():
                 raise BridgeError('invalid_fixed_cycle','A follow-up must reference its original full cycle',409)
             original = c.execute("""SELECT id,status FROM public.ai_collection_bridge_jobs
                 WHERE (fixed_cycle_id=%s OR followup_of=%s) AND symbol=%s AND heatmap_model=%s AND timeframe=%s
@@ -251,7 +254,7 @@ def insert(store, identity):
                 raise error
             if original and original['status'] in ('queued','running'):
                 raise BridgeError('map_in_progress','Original job has not finished',409)
-        if parent is None and (symbol,store.heatmap_model,tf) == ('BTC',1,'12H'):
+        if targets is None and (symbol,store.heatmap_model,tf) == ('BTC',1,'12H'):
             # Use the legacy retention windows, only for old terminal fixed jobs.
             # A nonterminal job may still need its evidence for local recovery.
             c.execute("""UPDATE public.ai_collection_bridge_evidence e SET image_png=NULL

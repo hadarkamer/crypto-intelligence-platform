@@ -206,6 +206,7 @@ class ProtocolHTTP(unittest.IsolatedAsyncioTestCase):
                 url='/health?fixed_cycle=btc-eth'
                 enabled=await (await client.get(url,headers=self.auth)).json()
                 self.assertTrue(enabled['fixed_cycle_id_supported'])
+                self.assertTrue(enabled['requested_targets_supported'])
                 self.assertEqual(enabled['basic_profiles']['symbols'],['BTC','ETH'])
                 self.gate.return_value={'code':'source_login_required'}
                 self.assertFalse((await (await client.get(url,headers=self.auth)).json())['fixed_cycle_id_supported'])
@@ -218,6 +219,35 @@ class ProtocolHTTP(unittest.IsolatedAsyncioTestCase):
                 disabled=await (await client.get(url,headers=self.auth)).json()
                 self.assertFalse(disabled['ok'])
                 self.assertFalse(disabled['fixed_cycle_id_supported'])
+
+    async def test_regular_coin_button_admits_only_its_explicit_targets(self):
+        from numeric_inputs import scoped_dispatch
+        manifest = ['BTC:1:12H', 'BTC:1:24H', 'BTC:1:48H']
+        requests = [dict(self.fixed('BTC', target.split(':')[-1]), requested_targets=manifest)
+                    for target in manifest]
+        # An arbitrary selected range can head a batch, including a one-row batch.
+        first = await self.post(requests[1])
+        self.assertIsNone(self.store.claim())
+        reservation = scoped_dispatch.reserve(self.store)
+        self.assertEqual(reservation[:2], (first['job_id'], self.cycle))
+        await self.post(requests[2])
+        await self.post(requests[0])
+        self.assertEqual((await self.post(requests[1]))['job_id'], first['job_id'])
+        await self.post(dict(requests[1], request_id=str(uuid4()), timeframe='1W'), 400)
+        await self.post(dict(requests[0], requested_targets=None), 400)
+        await self.post(dict(requests[0], request_id=str(uuid4()), requested_targets=manifest[:1]), 409)
+        with self.store.connect() as c:
+            rows = c.execute("""SELECT symbol,heatmap_model,timeframe,followup_of,followup_targets
+                               FROM public.ai_collection_bridge_jobs WHERE fixed_cycle_id=%s""",
+                             (self.cycle,)).fetchall()
+        self.assertEqual(len(rows), 3)
+        self.assertEqual({(r['symbol'], r['heatmap_model'], r['timeframe']) for r in rows},
+                         {('BTC', 1, tf) for tf in ('12H', '24H', '48H')})
+        self.assertTrue(all(r['followup_of'] is None and r['followup_targets'] == manifest for r in rows))
+        self.cycle = str(uuid4())
+        single = dict(self.fixed('ETH', '24H'), requested_targets=['ETH:1:24H'])
+        job = await self.post(single)
+        self.assertEqual((await self.post(single))['job_id'], job['job_id'])
 
     async def test_sparse_eth_only_uses_existing_queue_and_preserves_ownership(self):
         import threading
