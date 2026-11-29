@@ -249,6 +249,28 @@ class ProtocolHTTP(unittest.IsolatedAsyncioTestCase):
         job = await self.post(single)
         self.assertEqual((await self.post(single))['job_id'], job['job_id'])
 
+    async def test_followup_of_ordinary_batch_is_limited_to_original_declared_maps(self):
+        root = self.cycle
+        original_targets = ['BTC:1:12H','BTC:1:24H','BTC:1:48H']
+        originals = [await self.post(dict(self.fixed('BTC',tf),requested_targets=original_targets))
+                     for tf in ('12H','24H','48H')]
+        with self.store.connect() as c:
+            c.execute("UPDATE public.ai_collection_bridge_jobs SET status='failed',finished_at=now() WHERE fixed_cycle_id=%s",(root,))
+        _, plan = scoped_http._cycle_history_with_scope(self.store, root)
+        self.assertEqual(plan, {'followup_of':None,'requested_targets':original_targets})
+        self.cycle = str(uuid4())
+        follow = dict(self.fixed('BTC','24H'),followup_of=root,followup_targets=['BTC:1:24H'])
+        new = await self.post(follow)
+        self.assertEqual((await self.post(follow))['job_id'],new['job_id'])
+        self.assertNotIn(new['job_id'],[r['job_id'] for r in originals])
+        child = self.cycle
+        self.cycle = str(uuid4())
+        outside = dict(self.fixed('ETH','24H'),followup_of=root,followup_targets=['ETH:1:24H'])
+        self.assertEqual((await self.post(outside,409))['error']['code'],'invalid_fixed_cycle')
+        chained = dict(self.fixed('BTC','12H'),followup_of=child,followup_targets=['BTC:1:12H'])
+        self.assertEqual((await self.post(chained,409))['error']['code'],'invalid_fixed_cycle')
+        self.assertEqual(len(scoped_http.cycle_history(self.store,child)),1)
+
     async def test_sparse_eth_only_uses_existing_queue_and_preserves_ownership(self):
         import threading
         from types import SimpleNamespace

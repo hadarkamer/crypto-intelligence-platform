@@ -194,7 +194,7 @@ def _observation_receipts(stages):
             # The source image and the provider's free text belong to the private evidence
             # path. Only the reader's bounded audit fields travel with this checkpoint.
             receipt = {'status':status}
-            for key in ('initial_condition','condition','proof_condition','last_step','vision_status','independent_source'):
+            for key in ('initial_condition','condition','proof_condition','last_step','vision_status','vision_delivery_state','independent_source'):
                 value = step.get(key)
                 if isinstance(value,str) and re.fullmatch(r'[a-z][a-z0-9_]{0,79}',value):
                     receipt[key] = value
@@ -222,7 +222,7 @@ def _observation_receipts(stages):
                     motion[key] = step[key]
             if isinstance(step.get('column_time'), str) and re.fullmatch(iso_utc,step['column_time']):
                 motion['column_time'] = step['column_time']
-            for key in ('off_source','last_step','stationary_tag_proof','vision_status'):
+            for key in ('off_source','last_step','stationary_tag_proof','vision_status','vision_delivery_state'):
                 if isinstance(step.get(key), str) and re.fullmatch('[a-z][a-z0-9_]{0,40}', step[key]):
                     motion[key]=step[key]
             for key in ('captures','ocr_calls','ocr_elapsed_ms','elapsed_ms','screenshots','screenshot_ms',

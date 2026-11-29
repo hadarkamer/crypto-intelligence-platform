@@ -663,7 +663,7 @@ def _capture_basic_observation(page, symbol, model, timeframe, output, *, guard,
                                 emit('stage',dict(name='basic_'+phase+'_visual_intervention',status='skipped',
                                     question='calibrate_axis',vision_question='calibrate_axis',source_time=phase_side['source_time'],
                                     column_time=when,initial_condition=receipt.get('condition','axis_unverified'),
-                                    condition='vision_job_already_reserved',last_step='prior_request'))
+                                    condition=receipt.get('condition') or 'vision_job_already_requested',last_step='prior_request'))
                     finally:
                         emit('stage',dict(name='basic_'+phase+'_price_readout',status='observed' if result else 'failed',
                                           **receipt))

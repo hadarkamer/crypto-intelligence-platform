@@ -35,8 +35,12 @@ def available():
         return False
 
 
-def child_env():
+def child_env(*, sign_vision=False):
     env = {key:os.environ[key] for key in ENV if key in os.environ}
+    # Only the DB-owning run process signs the callback. browser_child() constructs
+    # its own allowlisted environment before starting Playwright and Firefox.
+    if sign_vision and 'COINGLASS_COLLECTOR_TOKEN' in os.environ:
+        env['COINGLASS_COLLECTOR_TOKEN'] = os.environ['COINGLASS_COLLECTOR_TOKEN']
     env.update(COINGLASS_MODERN_UI_ENABLED='true',COINGLASS_SESSION_STORE_ENABLED='true',
                COINGLASS_VERIFIED_SYMBOLS='BTC,ETH',COINGLASS_CYCLE_FIXED_SYMBOLS='BTC,ETH',
                COINGLASS_CYCLE_TABS='2',PYTHONNOUSERSITE='1',PYTHONDONTWRITEBYTECODE='1')
@@ -46,7 +50,7 @@ def child_env():
 async def launch(*args, capture=False):
     control = tempfile.TemporaryFile() if not capture else None
     try:
-        env=child_env()
+        env=child_env(sign_vision=args[:1] == ('run',))
         fds=()
         if control:
             env['COINGLASS_FIXED_REPORT_FD']=str(control.fileno())

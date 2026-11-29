@@ -167,19 +167,32 @@ def failure_cause(connection, job_ids):
     return causes
 
 
-def cycle_history(store, cycle):
+def _cycle_history_with_scope(store, cycle):
     with store.connect() as c:
         c.execute('SET TRANSACTION READ ONLY')
         rows = c.execute("""SELECT id,logical_request_id,symbol,heatmap_model,timeframe,status,
-                created_at,finished_at,error_code FROM public.ai_collection_bridge_jobs
+                created_at,finished_at,error_code,followup_of,followup_targets FROM public.ai_collection_bridge_jobs
                 WHERE fixed_cycle_id=%s ORDER BY created_at,id LIMIT 25""",(cycle,)).fetchall()
         if len(rows)>24:
             raise ValueError('Invalid fixed cycle size')
         reasons = failure_cause(c,[r['id'] for r in rows if r['status']=='failed'])
-    return [dict(job_id=str(r['id']),request_id=str(r['logical_request_id']),symbol=r['symbol'],model=r['heatmap_model'],
+    jobs = [dict(job_id=str(r['id']),request_id=str(r['logical_request_id']),symbol=r['symbol'],model=r['heatmap_model'],
                  timeframe=r['timeframe'],status=r['status'],created_at=r['created_at'].isoformat(),
                  finished_at=r['finished_at'].isoformat() if r['finished_at'] else None,error_code=r['error_code'],
                  **reasons.get(r['id'],{'error_stage':None,'error_reason':None})) for r in rows]
+
+    # The insert lock guarantees one immutable membership per cycle. Reject contradictory history.
+    plans = {(r['followup_of'], tuple(r['followup_targets'] or ())) for r in rows}
+    if len(plans) > 1:
+        raise ValueError('Inconsistent cycle plan')
+    parent, targets = next(iter(plans), (None, ()))
+    return jobs, {'followup_of': str(parent) if parent else None,
+                  'requested_targets': list(targets) if targets else None}
+
+
+def cycle_history(store, cycle):
+    jobs, _ = _cycle_history_with_scope(store, cycle)
+    return jobs
 
 
 async def history_handler(request, store):
@@ -193,10 +206,10 @@ async def history_handler(request, store):
             raise ValueError()
     except (ValueError,AttributeError):
         raise web.HTTPBadRequest() from None
-    jobs = await asyncio.to_thread(cycle_history,store,cycle)
+    jobs, scope = await asyncio.to_thread(_cycle_history_with_scope,store,cycle)
     if not jobs:
         return web.json_response({'error':{'code':'fixed_cycle_not_found'}},status=404,headers={'Cache-Control':'no-store'})
-    return web.json_response({'cycle_id':key,'jobs':jobs},headers={'Cache-Control':'no-store'})
+    return web.json_response({'cycle_id':key,'jobs':jobs,**scope},headers={'Cache-Control':'no-store'})
 
 
 def previous(c, store, cycle, rid, symbol, tf, parent, targets):
@@ -246,9 +259,11 @@ def insert(store, identity):
                 (symbol,store.heatmap_model,tf)).fetchone():
             raise BridgeError('map_in_progress','This map already has an active cycle',409)
         if parent:
-            if c.execute("""SELECT 1 FROM public.ai_collection_bridge_jobs WHERE fixed_cycle_id=%s
-                    AND followup_targets IS NOT NULL LIMIT 1""",(parent,)).fetchone():
-                raise BridgeError('invalid_fixed_cycle','A follow-up must reference its original full cycle',409)
+            root = c.execute("""SELECT followup_of,followup_targets FROM public.ai_collection_bridge_jobs
+                    WHERE fixed_cycle_id=%s ORDER BY created_at,id LIMIT 1""",(parent,)).fetchone()
+            if root and (root['followup_of'] is not None or
+                         (root['followup_targets'] is not None and not set(targets).issubset(root['followup_targets']))):
+                raise BridgeError('invalid_fixed_cycle','Follow-up targets must belong to the original cycle',409)
             original = c.execute("""SELECT id,status FROM public.ai_collection_bridge_jobs
                 WHERE (fixed_cycle_id=%s OR followup_of=%s) AND symbol=%s AND heatmap_model=%s AND timeframe=%s
                 AND status IN ('ready','queued','running')

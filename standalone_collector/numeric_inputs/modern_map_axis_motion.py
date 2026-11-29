@@ -442,6 +442,105 @@ def _roles(frames, clip, right, tag_band, source, cache, metrics):
     return reference,w1,w2
 
 
+def _fixed_print(frames, clip, right, band):
+    """A real badge has a complete, unchanged printed interior in off and one hover."""
+    from modern_map_axis_ocr import _tag_ink
+    x,y,w,_=clip
+    lo,hi=(n-y for n in band)
+    off=frames['off']
+    printed=[word.text for word in off.get('words',()) if lo<=word.mark[2]<=hi]
+    need(len(printed)==1,'motion_fixed_print_unverified')
+    detected=_tag_ink(off['image'],right-x,w,(lo,hi))
+    need(detected is not None,'motion_fixed_print_unverified')
+    rect,grey,ink,rectangular=detected
+    with grey:
+        need(rectangular and ink[0]>0 and ink[1]>0 and ink[2]<grey.width and ink[3]<grey.height,
+             'motion_fixed_print_clipped')
+        dark,light=grey.getextrema()
+    need(dark<light,'motion_fixed_print_unverified')
+    cuts=tuple(dark+(light-dark)*k for k in (.25,.5,.75))
+    with off['image'].crop(rect) as original:
+        for state in ('y1','y2'):
+            frame=frames[state]
+            if [word.text for word in frame.get('words',()) if lo<=word.mark[2]<=hi]!=printed:
+                continue
+            with frame['image'].crop(rect) as peer:
+                if (peer.tobytes()==original.tobytes() or
+                        _corner_shadow(original,peer) and _stationary_ink(original,peer,cuts)):
+                    return printed[0]
+    raise UnverifiedMotion('motion_fixed_print_changed')
+
+
+def _painted_cursor(frames, state, peer, clip, right, proposed):
+    """Bind the transcript to a native draw at this pointer and a label that moves away."""
+    x,y,_,_=clip
+    frame=frames[state]
+    px,py=frame['point']
+    native={(m['text'],m['x'],m['y']) for m in frame['marks']
+            if abs(m['y']-py)<=.5 and m['x']>px}
+    need(px==right and len(native)==1,'motion_native_cursor_ambiguous')
+    text,left,_=native.pop()
+    need(re.fullmatch(PRICE,text),'motion_cursor_not_numeric')
+    words=[v for v in frame['words'] if v.top<=py-y<v.top+v.height
+           and v.left-1<=left-x<=v.left+v.width]
+    need(len(words)==1,'motion_cursor_glyph_missing')
+    word=words[0]
+    # A second reading can resolve an OCR disagreement only when it independently
+    # matches the exact text CoinGlass painted for this particular pointer event.
+    reading=proposed if proposed is not None else word.text
+    need(isinstance(reading,str) and len(reading)<=40 and re.fullmatch(PRICE,reading)
+         and number(reading)==number(text),'motion_cursor_transcription_disagrees')
+    rect=(floor(word.left),floor(word.top),ceil(word.left+word.width),ceil(word.top+word.height))
+    with frame['image'].crop(rect) as current:
+        bg,ink=_palette(current)
+        need(ink,'motion_cursor_glyph_missing')
+        for other_state in (peer,'off'):
+            other=frames[other_state]
+            need(not any(m['text']==text and abs(m['x']-left)<=.5 and abs(m['y']-py)<=.5 for m in other['marks'])
+                 and not any(w.text==text and w.top<=py-y<w.top+w.height for w in other['words']),
+                 'motion_cursor_did_not_move')
+            with other['image'].crop(rect) as earlier,ImageChops.difference(current,earlier) as delta:
+                # The whole printed span must change with the pointer. A new
+                # tooltip elsewhere or a recoloured edge beside a tick cannot qualify.
+                ext=delta.getbbox()
+                need(ext and ext[2]-ext[0]>=current.width-2 and ext[3]-ext[1]>=current.height-2,
+                     'motion_cursor_did_not_move')
+    return word._replace(text=text),bg,ink
+
+
+def _nominated_motion_axis(frames,frame,box,bounds,clip,receipt,mark,labels,sample,cache,reference,sidebar_levels,roles=None):
+    if not all(f.get('words') for f in frames.values()) or not _axis_unchanged(frames,frame,clip,bounds):
+        return None
+    try:
+        fixed=_fixed_print(frames,clip,bounds[2],receipt['tag_bands'][0])
+        if roles is not None:
+            y=roles.get('tag_y')
+            lo,hi=receipt['tag_bands'][0]
+            need(roles.get('witness')=='fixed_tag_and_moving_cursor' and type(y) is int and 0<=y<=1000
+                 and lo<=clip[1]+(clip[3]-1)*y/1000<=hi
+                 and all(isinstance(roles.get(k),str) and len(roles[k])<=40 and re.fullmatch(PRICE,roles[k])
+                         for k in ('fixed_tag','at_first','at_second'))
+                 and number(roles['fixed_tag'])==number(fixed),
+                 'vision_reference_unconfirmed')
+        first,bg1,ink1=_painted_cursor(frames,'y1','y2',clip,bounds[2],roles.get('at_first') if roles else None)
+        second,bg2,ink2=_painted_cursor(frames,'y2','y1',clip,bounds[2],roles.get('at_second') if roles else None)
+        need(bg1==bg2 and ink1 & ink2 and
+             (first.top+first.height<=second.top or second.top+second.height<=first.top),'motion_label_style_or_position_changed')
+        need(len({number(w)[0] for w in (first.text,second.text,fixed)})==3,'motion_price_direction_ambiguous')
+        _confirm_original_marker(frames,mark,first)
+        kept=[m for m in labels if tuple(m[:3])!=mark]
+        need(len(kept)+1==len(labels),'motion_original_mark_disagrees')
+        verified={}
+        result=axis_scale_live(frame,box,bounds,kept,reference=reference,cache=cache,pointer_y=sample['pointer_y'],
+                               observe=verified.update,sidebar_levels=sidebar_levels,
+                               timeout=ui.limited_timeout(1000*TIMEOUT)/1000)
+        need(result and number(result[0])==number(fixed),'motion_native_line_unverified')
+        _confirm_cursor_scale(frames,first,second,result)
+        return result,verified
+    except UnverifiedMotion:
+        return None
+
+
 def _corroborate_roles(reply,frames,clip,tag_band,explicit_price):
     """A proposed transcription may resolve a role only with an independent same-map price
     and native labels appearing at each cursor height and absent at that height elsewhere.
@@ -511,6 +610,9 @@ def _dispatch_question(phase, audit, advisor, frames, question, sample, guard_ep
     if not isinstance(status,str) or not re.fullmatch(r'[a-z][a-z0-9_]{0,40}',status):
         status='incomplete_reply'
     audit['vision_status']=status
+    delivery=reply.get('delivery_state') if isinstance(reply,dict) else None
+    if delivery in ('not_dispatched_by_this_request','dispatch_started_unconfirmed','provider_responded','delivery_unconfirmed'):
+        audit['vision_delivery_state']=delivery
     if isinstance(reply,dict) and isinstance(reply.get('binding'),str) and re.fullmatch('[a-f0-9]{64}',reply['binding']):
         audit['vision_binding']=reply['binding']
     # A returned price or requested follow-up cannot reopen a stale observation.
@@ -690,6 +792,13 @@ def resolve(page,frame,box,bounds,labels,reference,sample,cache,receipt,mark,pha
                                 and _axis_unchanged(frames,frame,clip,bounds)):
                             raise
                         audit['motion_condition']=str(first)
+                        native=_nominated_motion_axis(frames,frame,box,bounds,clip,receipt,mark,labels,sample,
+                                                      cache,reference,sidebar_levels)
+                        if native:
+                            result,verified=native
+                            audit['ocr_calls']+=verified.get('ocr_calls',0)
+                            receipt.update(ticks=verified.get('ticks',[]))
+                            return publish(result,'fixed_badge_and_native_cursor')
                         question='identify_roles'
                     else:
                         audit.update(reference=price,cursor_values=[w1.text,w2.text])
@@ -780,6 +889,13 @@ def resolve(page,frame,box,bounds,labels,reference,sample,cache,receipt,mark,pha
             with _timed(audit,'decode_ms'):
                 confirmed_receipt=receipt
                 if question=='identify_roles':
+                    native=_nominated_motion_axis(frames,frame,box,bounds,clip,receipt,mark,labels,sample,
+                                                   cache,reference,sidebar_levels,roles)
+                    if native:
+                        result,verified=native
+                        audit['ocr_calls']+=verified.get('ocr_calls',0)
+                        receipt.update(ticks=verified.get('ticks',[]))
+                        return publish(result,'source_corroborated_vision')
                     proposed=roles.get('fixed_tag')
                     _,w1,w2=_corroborate_roles(reply,frames,clip,receipt['tag_bands'][0],proposed)
                     _confirm_original_marker(frames,mark,w1)

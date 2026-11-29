@@ -86,7 +86,7 @@ async def ask_parent(reader, writer, evidence):
 def server_read(row, evidence):
     key=os.getenv('COINGLASS_COLLECTOR_TOKEN','')
     if len(key)<32:
-        return {'status':'service_unavailable'}
+        return {'status':'callback_key_missing', 'delivery_state':'not_dispatched_by_this_request'}
     keys = {'stage','column','width','height','frames'}
     if not isinstance(evidence,dict):
         return {'status':'invalid_evidence'}
@@ -113,8 +113,11 @@ def server_read(row, evidence):
                        'X-DH-Time':ts,'X-DH-Signature':mac})
         response=client.getresponse()
         raw=response.read(8193)
+        if response.status in (400, 401, 403):
+            return {'status': 'invalid_evidence' if response.status == 400 else 'callback_unauthorized',
+                    'binding':binding, 'delivery_state':'not_dispatched_by_this_request'}
         if len(raw)>8192 or response.status!=200:
-            return {'status':'invalid_evidence' if response.status == 400 else 'callback_unavailable'}
+            return {'status':'callback_unavailable', 'binding':binding, 'delivery_state':'delivery_unconfirmed'}
         reply=json.loads(raw)
         expected = dict(job=job, cycle=payload['cycle'], binding=binding,
                         stage=payload['stage'], column=payload['column'])
@@ -127,7 +130,9 @@ def server_read(row, evidence):
         allowed = {'assigned','unknown','needs_observation','invalid_evidence','incomplete_reply',
                    'provider_unavailable','provider_timeout','provider_rate_limited','provider_quota',
                    'service_unavailable','already_reserved_or_budget_exhausted','reservation_unavailable',
-                   'budget_insufficient','budget_exhausted','job_already_reserved','receipt_unavailable'}
+                   'budget_insufficient','budget_exhausted','job_already_reserved','receipt_unavailable',
+                   'provider_credentials_missing','provider_unauthorized','provider_output_limit',
+                   'prior_dispatch_unconfirmed'}
         if reply.get('status') not in allowed:
             return {'status':'incomplete_reply'}
         result = {k: reply.get(k) for k in ('status', 'roles', 'usage')}
@@ -140,9 +145,9 @@ def server_read(row, evidence):
               elapsed_ms=reply.get('elapsed_ms'),http_status=reply.get('http_status'))),flush=True)
         return result
     except TimeoutError:
-        return {'status':'callback_timeout'}
+        return {'status':'callback_timeout', 'binding':binding, 'delivery_state':'delivery_unconfirmed'}
     except (HTTPException,ValueError,OSError):
-        return {'status':'callback_unavailable'}
+        return {'status':'callback_unavailable', 'binding':binding, 'delivery_state':'delivery_unconfirmed'}
     finally:
         client.close()
 
