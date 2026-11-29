@@ -304,7 +304,13 @@ def _process_basic_btc(root, run_id, acknowledge, *, base_only,target=('BTC',1,'
                 overview.clear()
                 hovers.clear()
                 motion_frames.clear()
-                stages[:] = [dict(data, name='basic_reobserve', status='discarded')]
+                discarded = dict(data, name='basic_reobserve', status='discarded')
+                # The original provider receipt belongs exclusively to the discarded observation.
+                for step in stages:
+                    if step.get('vision_binding'):
+                        discarded['discarded_vision_binding'] = step['vision_binding']
+                        break
+                stages[:] = [discarded]
             elif kind == 'motion_frame':
                 state = data.get('state')
                 if state in ('y1', 'y2', 'off'):

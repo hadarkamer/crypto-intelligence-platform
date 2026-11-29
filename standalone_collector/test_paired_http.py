@@ -331,6 +331,19 @@ class ProtocolHTTP(unittest.IsolatedAsyncioTestCase):
                 r,=value['jobs']
                 self.assertEqual((r['job_id'],r['error_stage'],r['error_reason']),(job['job_id'],'basic_opening_axis_motion','source_timeout'))
                 self.assertNotIn('private_data',str(value))
+                # A matching closing-stage alert points to the phase that spent its slot.
+                # A subsequent change of source epoch must retain its own reason.
+                for stage, reason, expected_stage in [
+                    ('basic_closing_price_axis','vision_provider_timeout','basic_closing_axis_motion'),
+                    ('basic_verify_closing_market','closing_column_changed','basic_verify_closing_market'),
+                ]:
+                    changed = dict(original, failure={'name':stage,'condition':reason},
+                        basic_closing_axis_motion={'status':'failed','condition':'vision_provider_timeout'})
+                    with self.store.connect() as c:
+                        c.execute("UPDATE public.ai_collection_bridge_evidence SET diagnostic=%s WHERE job_id=%s",
+                                  (Jsonb({'measured_btc_partial_v1':changed}), job['job_id']))
+                    projected = (await (await client.get(url,headers=self.auth)).json())['jobs'][0]
+                    self.assertEqual((projected['error_stage'],projected['error_reason']), (expected_stage,reason))
                 # An unrelated partial cannot attribute a cause to this job.
                 with self.store.connect() as c:
                     c.execute("UPDATE public.ai_collection_bridge_evidence SET diagnostic=jsonb_set(diagnostic,'{measured_btc_partial_v1,identity,symbol}','\"BTC\"') WHERE job_id=%s",(job['job_id'],))

@@ -181,6 +181,9 @@ def _observation_receipts(stages):
                 digest = step.get('discarded_image_sha256')
                 if isinstance(digest,str) and re.fullmatch(r'[a-f0-9]{64}',digest):
                     receipt['discarded_image_sha256'] = digest
+                binding = step.get('discarded_vision_binding')
+                if isinstance(binding, str) and re.fullmatch(r'[a-f0-9]{64}', binding):
+                    receipt['discarded_vision_binding'] = binding
                 from modern_map_overview import _FIELDS
                 if step.get('field') in (*_FIELDS,'source_time','sidebar_levels','raw_sidebar_rows','duplicate_sidebar_levels'):
                     receipt['field'] = step['field']
@@ -190,7 +193,7 @@ def _observation_receipts(stages):
         elif name in ('basic_opening_axis_motion','basic_closing_axis_motion') and status in ('ok','failed'):
             from modern_map_evidence import PRICE
             motion = {'status':status}
-            for key in ('initial_condition', 'condition'):
+            for key in ('initial_condition', 'condition', 'proof_condition', 'motion_condition'):
                 if isinstance(step.get(key), str) and re.fullmatch('[a-z][a-z0-9_]{0,64}', step[key]):
                     motion[key] = step[key]
             if isinstance(step.get('column_time'), str) and re.fullmatch(iso_utc,step['column_time']):
@@ -202,6 +205,22 @@ def _observation_receipts(stages):
                         'pointer_wait_ms','acquire_ms','decode_ms','decode_reserve_ms','vision_elapsed_ms'):
                 if type(step.get(key)) in (int,float) and 0 <= step[key] <= 3600000:
                     motion[key] = step[key]
+            for key, allowed in (
+                ('vision_question', {'trace_line', 'read_tag', 'identify_roles'}),
+                ('followup_action', {'move_cursor', 'read_column_value', 'widen_chart_region'}),
+            ):
+                if isinstance(step.get(key), str) and step[key] in allowed:
+                    motion[key] = step[key]
+            precision = step.get('display_precision')
+            if isinstance(precision, str) and len(precision) <= 40 and re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', precision):
+                motion['display_precision'] = precision
+            binding = step.get('vision_binding')
+            if isinstance(binding, str) and re.fullmatch(r'[a-f0-9]{64}', binding):
+                motion['vision_binding'] = binding
+            for key in ('line_row', 'verified_line_periods', 'total_line_periods'):
+                value = step.get(key)
+                if type(value) is int and 0 <= value <= 32768:
+                    motion[key] = value
             for key in ('reference','cursor_values'):
                 values = [step.get(key)] if key == 'reference' else step.get(key)
                 if (isinstance(values,list) and len(values) == (1 if key=='reference' else 2)

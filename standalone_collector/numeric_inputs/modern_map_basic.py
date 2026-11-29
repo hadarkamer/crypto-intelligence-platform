@@ -397,7 +397,8 @@ def _capture_basic_observation(page, symbol, model, timeframe, output, *, guard,
                             column<=datetime.fromisoformat(side['source_time']),'latest_column_not_established')
                 marks=stage('read_numeric_price_axis',lambda:axis_marks(page,box,prior_marks,initial_marks))
                 ocr_cache={}
-                def read_axis(phase,frame,chart,plot,labels,phase_side,pointer):
+                phase_templates={}  # job-local; a discarded source epoch begins with an empty table
+                def read_axis(phase,frame,chart,plot,labels,phase_side,pointer,phase_surface):
                     reference=phase_side.get('raw_last_price')
                     receipt={}
                     result=None
@@ -407,12 +408,17 @@ def _capture_basic_observation(page, symbol, model, timeframe, output, *, guard,
                                               pointer_y=pointer.get('y'),sidebar_levels=phase_side.get('sidebar_levels'))
                         if result is None and base_only and pointer.get('sample') and phase not in motion_budget:
                             mark=motion.ambiguous_mark(receipt)
-                            if mark is not None:
+                            from modern_map_visual_proof import eligible,prepare_visual_receipt
+                            if mark is None and len(receipt.get('tag_bands',[]))>1:
+                                receipt=prepare_visual_receipt(frame,chart,plot,receipt,cache=ocr_cache,
+                                    timeout=ui.limited_timeout(10000)/1000)
+                            if mark is not None or eligible(frame,chart,plot,receipt):
                                 motion_budget.add(phase)
                                 same_document()
                                 identity(page,symbol,model,timeframe)
                                 def verify_motion_epoch():
                                     same_document()
+                                    identity(page,symbol,model,timeframe)
                                     current_side=overview(page)
                                     prove_observations(phase_side,current_side,emit,base_only=True)
                                     then=phase_side.get('raw_last_price')
@@ -426,7 +432,11 @@ def _capture_basic_observation(page, symbol, model, timeframe, output, *, guard,
                                         source_update=datetime.fromisoformat(phase_side['source_time']))
                                 result=motion.resolve(page,frame,chart,plot,labels,reference,pointer['sample'],
                                                       ocr_cache,receipt,mark,phase,same_document,emit,verify_epoch=verify_motion_epoch,
-                                                      verify_vision_column=verify_vision_column)
+                                                      verify_vision_column=verify_vision_column,sidebar_levels=phase_side.get('sidebar_levels'),
+                                                      source_surface=phase_surface,vision_spend=motion_budget,
+                                                      templates=phase_templates,epoch_key=(symbol,model,timeframe,phase_side['source_time'],
+                                                          pointer['sample']['latest_time'],phase_side['raw_column_period']),
+                                                      model=model,price_step=phase_side['raw_price_step'],prechecked=mark is None)
                                 same_document()
                                 identity(page,symbol,model,timeframe)
                     finally:
@@ -435,7 +445,7 @@ def _capture_basic_observation(page, symbol, model, timeframe, output, *, guard,
                     require(result is not None,receipt.get('condition','axis_unverified'))
                     return result,receipt.get('method','dom_canvas')
                 scale,source_method=stage('basic_verified_price_axis',lambda:read_axis(
-                    'opening',screen,box,bounds,marks,side,opening_pointer))
+                    'opening',screen,box,bounds,marks,side,opening_pointer,surface))
                 raw_ref,where=scale
                 regions,native_bins,bin_height=stage('basic_classify_latest_edge',lambda:right_edge_regions(
                     screen,bounds,side,scale,model))
@@ -485,7 +495,7 @@ def _capture_basic_observation(page, symbol, model, timeframe, output, *, guard,
                             after=record('recheck_market_update',lambda:overview(page))
                             verified_side,after=record('basic_verify_closing_market',lambda:prove_observations(side,after,emit,base_only=base_only))
                             end_scale,_=record('basic_closing_price_axis',lambda:read_axis(
-                                'closing',final,closing_box,closing_bounds,end_marks,after,closing_pointer))
+                                'closing',final,closing_box,closing_bounds,end_marks,after,closing_pointer,current_surface if base_only else None))
                             if number(end_scale[0])[0]!=number(raw_ref)[0]:
                                 emit('stage',dict(name='basic_compare_reference',status='failed',
                                     expected={'reference':raw_ref},received={'reference':end_scale[0]}))

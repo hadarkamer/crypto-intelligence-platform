@@ -145,8 +145,11 @@ def failure_cause(connection, job_ids):
     causes = {}
     for row in rows:
         stage, reason = row['stage'], row['reason']
-        if stage == 'basic_verified_price_axis':
+        if stage in ('basic_verified_price_axis', 'basic_closing_price_axis'):
             for phase in phases:
+                if stage == 'basic_closing_price_axis' and (
+                        not phase.startswith('basic_closing_') or row[phase+'_reason'] != reason):
+                    continue
                 if row[phase+'_status']=='failed' and row[phase+'_reason']:
                     stage,reason = phase,row[phase+'_reason']
                     if phase.endswith('_axis_motion') and reason=='motion_unverified' and row['reason']=='TimeoutError':

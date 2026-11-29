@@ -16,6 +16,7 @@ from model1_execution import StageFailure
 from modern_map_axis import MAX_TAG_RESIDUAL
 from modern_map_axis_ocr import TIMEOUT, _ocr_marks, axis_scale_live
 from modern_map_cursor import _INSTALL, decode
+from modern_map_cells import _agree
 from modern_map_evidence import PRICE, number, source_clock
 from modern_map_surface import _INSPECT
 from modern_map_tooltip import _DOM
@@ -40,8 +41,6 @@ def need(condition, reason):
 
 
 def ambiguous_mark(receipt):
-    if receipt.get('condition') not in ('reference_conflict', 'pointer_price_unverified'):
-        return None
     candidates = {(m['text'], m['x'], m['y']) for m in receipt.get('pointer_evidence', ())
                   if m.get('reason') in ('at_reference_tag', 'ambiguous_pointer_off_axis')}
     return candidates.pop() if len(candidates) == 1 and len(receipt.get('tag_bands', ())) == 1 else None
@@ -450,6 +449,7 @@ def _corroborate_roles(reply,frames,clip,tag_band,explicit_price):
     """
     need(isinstance(reply,dict) and reply.get('status')=='assigned','vision_role_unverified')
     roles=reply.get('roles') or {}
+    need(isinstance(roles,dict),'vision_incomplete_reply')
     price=roles.get('fixed_tag')
     candidates=[price,roles.get('at_first'),roles.get('at_second')]
     need(all(isinstance(s,str) and len(s)<=32 and re.fullmatch(PRICE,s) for s in candidates),
@@ -481,95 +481,322 @@ def _corroborate_roles(reply,frames,clip,tag_band,explicit_price):
     return price,a,b
 
 
-def resolve(page,frame,box,bounds,labels,reference,sample,cache,receipt,mark,phase,guard,emit,*,verify_epoch=None,verify_vision_column=None):
-    """Keep all original axis checks, removing only the mark demonstrably moving with the pointer."""
+def _dispatch_question(phase, audit, advisor, frames, question, sample, guard_epoch, check_column, spend,
+                       *,remaining_job=None,local_seconds=0):
+    """The sole one-per-job allowance covers both phases and a source restart."""
+    from modern_map_vision import frame_payload
+    if not advisor:
+        raise UnverifiedMotion('vision_service_unavailable')
+    need('vision_dispatched' not in spend, 'vision_job_already_reserved')
+    evidence=frame_payload(frames,phase,sample['latest_time'],question=question)
+    need(evidence,'vision_invalid_evidence')
+    started_check=time.monotonic()
+    guard_epoch()
+    check_column()
+    # Opening also owes a separate closing observation. Leave room for the
+    # callback, the measured source rechecks and the remaining local decode
+    # allocation, using the actual deadline of the native job.
+    if remaining_job:
+        from modern_map_vision import CALLBACK_TIMEOUT_SECONDS
+        checks=(time.monotonic()-started_check)*(2 if phase=='opening' else 1)
+        need(remaining_job()>CALLBACK_TIMEOUT_SECONDS+checks+local_seconds,'vision_job_time_insufficient')
+    # HMAC and durable server reservation bind the request to the current lane's
+    # job. Mark before IPC even if the send or acknowledgement is lost.
+    spend.add('vision_dispatched')
+    audit.update(vision_question=question,last_step='vision')
+    with _timed(audit,'vision_elapsed_ms'):
+        reply=advisor(evidence)
+    status=reply.get('status') if isinstance(reply,dict) else None
+    if not isinstance(status,str) or not re.fullmatch(r'[a-z][a-z0-9_]{0,40}',status):
+        status='incomplete_reply'
+    audit['vision_status']=status
+    if isinstance(reply,dict) and isinstance(reply.get('binding'),str) and re.fullmatch('[a-f0-9]{64}',reply['binding']):
+        audit['vision_binding']=reply['binding']
+    # A returned price or requested follow-up cannot reopen a stale observation.
+    guard_epoch()
+    check_column()
+    need(status in ('assigned','needs_observation'), 'vision_'+status)
+    return reply
+
+
+def question_for(receipt):
+    return 'trace_line' if receipt.get('reference') or len(receipt.get('reference_candidates',[]))==1 else 'read_tag'
+
+
+def _visual_crop(frame,chart,bounds,surface,max_width=450):
+    """Copy only plot + right-axis pixels from this protected, cursor-off phase."""
+    left,top,right,bottom=bounds
+    end=min(chart[0]+chart[2],frame.width)
+    x=max(left,end-max_width)
+    need(0<=x<right<end and 32<bottom-top+1<=1400 and 0<=top<=bottom<frame.height,
+         'visual_source_crop_unusable')
+    need(surface is not None and all(c<=x or a>=end or d<=top or b>bottom
+         for a,b,c,d in surface['unknown']+surface['covered']), 'visual_source_crop_obstructed')
+    return x,top,end-x,bottom-top+1
+
+
+def _explicit_column_value(page,box,bounds,sample,guard,stats):
+    """Read only an explicitly named price inside the dated latest-column tooltip."""
+    x,y=sample['latest_x'],sample['pointer_y']
+    off=(max(0,box[0]-2),max(0,box[1]-2))
+    target=datetime.fromisoformat(sample['latest_time'])
+    # Restrict to dt/dd or table label/value pairs inside the *same* tooltip
+    # that printed both its verified timestamp and latest-column caption.
+    selector=r"""(w, [point,bounds])=>{
+      const f=w.cursorRead();
+      if(w.nativePoint()?.join()!==point.join()||f.tooltip.length!==1)return null;
+      const [stamp,caption]=f.tooltip[0], [l,t,r,b]=bounds, values=new Set();
+      const norm=s=>(s||'').replace(/\s+/g,' ').trim();
+      for(const label of document.querySelectorAll('dt,th,td')){
+        if(!/^(?:reference \(last price\)|reference price|last price)$/i.test(norm(label.innerText)))continue;
+        const value=label.nextElementSibling;
+        if(!value||!['DD','TD'].includes(value.tagName)||!value.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))continue;
+        const text=norm(value.innerText);
+        if(!/^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(text)||text.length>40)continue;
+        for(let el=label.parentElement;el&&el!==document.body;el=el.parentElement){
+          const z=el.getBoundingClientRect();
+          if(z.width>(r-l)*.9||z.height>(b-t)*.95)break;
+          if(z.width>0&&z.height>0&&z.left>=l&&z.right<=r+1&&z.top>=t&&z.bottom<=b+1&&
+              el.contains(value)&&norm(el.innerText).includes(stamp)&&norm(el.innerText).includes(caption)){
+            values.add(text);break;
+          }
+        }
+      }
+      return {frame:f,values:[...values]};
+    }"""
+    with ExitStack() as cleanup:
+        with _timed(stats,'pointer_wait_ms'):
+            cleanup.enter_context(getattr(page,'pointer_scope',nullcontext)())
+        guard()
+        watch=page.evaluate_handle(ui.PAINT,[*box,True])
+        def restore():
+            try:watch.evaluate('w=>{w.releasePoint?.();w.restore()}')
+            finally:
+                try:watch.dispose()
+                finally:page.mouse.move(*off)
+        cleanup.callback(restore)
+        watch.evaluate(_INSTALL,[box,bounds])
+        watch.evaluate(_POINTER)
+        page.mouse.move(*off)
+        ui.wait_for(page,lambda:watch.evaluate('w=>w.cursorOff()'),timeout=2)
+        watch.evaluate('w=>w.cursorMove()')
+        page.mouse.move(x,y)
+        def at_column():
+            observed=watch.evaluate(selector,[[x,y],list(bounds)])
+            if not observed:return None
+            decoded=decode(observed['frame'],x,sample['period_seconds'],True)
+            if not decoded:return None
+            try:
+                stamp=source_clock(decoded[0],target,column=True,max_lag=sample['period_seconds'])
+            except StageFailure as error:
+                raise UnverifiedMotion('visual_column_value_unconfirmed') from error
+            need(stamp==target,'visual_column_changed')
+            return observed
+        matched=ui.wait_for(page,at_column,timeout=2)
+        guard()
+        return matched['values'][0] if len(matched['values'])==1 else None
+
+
+def _axis_unchanged(frames,frame,clip,bounds):
+    x,y,w,h=clip
+    with frame.crop((bounds[2]+1,y,x+w,y+h)) as original, frames['off']['image'].crop((bounds[2]+1-x,0,w,h)) as outside:
+        return original.tobytes()==outside.tobytes()
+
+
+def _confirm_original_marker(frames,mark,word):
+    need(number(mark[0])[0]==number(word.text)[0] and
+         any(m['text']==mark[0] and abs(m['x']-mark[1])<=1 and abs(m['y']-mark[2])<=1
+             for m in frames['y1']['marks']), 'motion_original_mark_disagrees')
+
+
+def _confirm_cursor_scale(frames,w1,w2,result):
+    for state,word in (('y1',w1),('y2',w2)):
+        need(abs(result[1](float(number(word.text)[0]))-frames[state]['point'][1])<=MAX_TAG_RESIDUAL,
+             'motion_cursor_scale_disagrees')
+
+
+def resolve(page,frame,box,bounds,labels,reference,sample,cache,receipt,mark,phase,guard,emit,*,verify_epoch=None,
+            verify_vision_column=None,sidebar_levels=None,source_surface=None,vision_spend=None,templates=None,epoch_key=None,model=None,price_step=None,prechecked=False):
+    """Keep the clear path unchanged. Additional source work is bounded per ambiguous phase."""
+    from modern_map_visual_proof import adjudicate,eligible,glyph_template,local_proof,recheck_template
     started=time.monotonic()
     audit=dict(name='basic_'+phase+'_axis_motion',status='failed',initial_condition=receipt['condition'],
                condition='motion_unverified',column_time=sample['latest_time'],captures=0,ocr_calls=0,
                pointer_wait_ms=0,acquire_ms=0,decode_ms=0,screenshot_ms=0,screenshots=0)
     frames={}
+    optics={}
+    assisted=verify_epoch is not None and verify_vision_column is not None and vision_spend is not None
+    advisor=getattr(page,'__dict__',{}).get('price_role_advisor')
+    proof_options=dict(reference=reference,sidebar_levels=sidebar_levels,model=model,price_step=price_step)
+    def local_geometry():
+        result=local_proof(frame,box,bounds,receipt,audit=optics,**proof_options)
+        if not result and phase=='closing' and templates is not None and epoch_key in templates:
+            result=recheck_template(frame,box,bounds,receipt,templates[epoch_key],audit=optics,**proof_options)
+            if result:audit['stationary_tag_proof']='fresh_phase_glyph_and_line'
+        return result
+    def publish(result,method):
+        verified_price=result[0]
+        need(reference is None or _agree(number(reference),number(verified_price)),'visual_explicit_price_disagrees')
+        guard()
+        ui.limited_timeout(1)
+        audit.update(status='ok',condition='verified',reference=verified_price,last_step='complete',stationary_tag_proof=method)
+        if phase=='opening' and method=='source_corroborated_vision' and templates is not None and epoch_key is not None:
+            template=glyph_template(frame,box,bounds,receipt,optics.get('printed_reference',roles.get('fixed_tag',verified_price)),
+                                    tag_band=optics.get('tag_band'))
+            if template:templates[epoch_key]=template
+        receipt.update(condition='verified',reference=verified_price)
+        return result
     try:
         with ExitStack() as stack:
             local_deadline=stack.enter_context(ExitStack())
             local_deadline.enter_context(ui.map_access_budget(ui.limited_timeout(1000*TIMEOUT)/1000))
             guard()
-            # Two new price strips require two decodes. Reserve their observed cost
-            # (at least one second for each invocation on the one-core service) within
-            # the original ten-second cap, including time spent waiting on the pointer.
-            per_call=receipt.get('ocr_elapsed_ms',0)/max(1,receipt.get('ocr_calls',0))
-            reserve=round(2*max(1000,per_call))
-            remaining=ui.limited_timeout(1000*TIMEOUT)
-            audit['decode_reserve_ms']=reserve
-            need(remaining>reserve,'motion_decode_budget_unavailable')
-            with _timed(audit,'acquire_ms'), ui.map_access_budget((remaining-reserve)/1000):
-                clip=_acquire(page,box,bounds,sample,guard,phase,emit,stack,frames,frame,audit,verify_epoch is not None)
-                guard()
-                if audit.get('off_source')=='existing_phase_capture':
-                    audit['last_step']='recheck_source_epoch'
-                    verify_epoch()
-                ui.limited_timeout(1)
-            audit['last_step']='decode'
-            with _timed(audit,'decode_ms'):
-                try:
-                    price,w1,w2=_roles(frames,clip,bounds[2],receipt['tag_bands'][0],frame,cache,audit)
-                except UnverifiedMotion as first:
-                    advisor=getattr(page,'__dict__',{}).get('price_role_advisor')
-                    if not advisor or not verify_epoch or not verify_vision_column or str(first) not in (
-                            'motion_tag_not_unique','motion_tag_not_visible_twice',
-                            'moving_text_unverified_y1','moving_text_unverified_y2'):
-                        raise
-                    from modern_map_vision import frame_payload
-                    evidence=frame_payload(frames,phase,sample['latest_time'])
-                    if not evidence:
-                        raise
-                    verify_epoch()
-                    # Provider wait runs outside the local decode allowance; the job's
-                    # outer deadline still applies. The pointer scope ended in _acquire.
-                    remaining_local=ui.limited_timeout(1000*TIMEOUT)
-                    local_deadline.close()
-                    with _timed(audit,'vision_elapsed_ms'):
-                        reply=advisor(evidence)
-                    local_deadline.enter_context(ui.map_access_budget(ui.limited_timeout(remaining_local)/1000))
-                    audit['vision_status']=reply.get('status','incomplete_reply')
-                    if audit['vision_status']!='assigned':
-                        raise first
-                    verify_epoch()
+            if mark is None:
+                # A complete source crop and calibrated axis are mandatory even for an
+                # unfamiliar problem. Eligibility is physical, not a list of error names.
+                need(assisted and (prechecked or eligible(frame,box,bounds,receipt)),receipt['condition'])
+                with _timed(audit,'decode_ms'):
+                    result=local_geometry()
+                if result:
+                    return publish(result,audit.get('stationary_tag_proof','source_line_geometry'))
+                need(not optics.get('precision_unavailable'),'visual_source_precision_unavailable')
+                need(not optics.get('visual_evidence_unavailable'),optics.get('condition','visual_source_unconfirmed'))
+                question=question_for(receipt)
+            else:
+                # Leave room for the two new price strips on this same one-core
+                # worker. Acquisition and its cursor lock never extend into IPC.
+                per_call=receipt.get('ocr_elapsed_ms',0)/max(1,receipt.get('ocr_calls',0))
+                reserve=round(2*max(1000,per_call))
+                remaining=ui.limited_timeout(1000*TIMEOUT)
+                audit['decode_reserve_ms']=reserve
+                need(remaining>reserve,'motion_decode_budget_unavailable')
+                with _timed(audit,'acquire_ms'), ui.map_access_budget((remaining-reserve)/1000):
+                    clip=_acquire(page,box,bounds,sample,guard,phase,emit,stack,frames,frame,audit,verify_epoch is not None)
+                    guard()
+                    if audit.get('off_source')=='existing_phase_capture':
+                        audit['last_step']='recheck_source_epoch'
+                        verify_epoch()
+                    ui.limited_timeout(1)
+                audit['last_step']='decode'
+                with _timed(audit,'decode_ms'):
                     try:
-                        price,w1,w2=_corroborate_roles(reply,frames,clip,receipt['tag_bands'][0],reference)
-                    except UnverifiedMotion as validation:
-                        audit['vision_status']=str(validation)
-                        raise first
-                    verify_vision_column()
-                    audit['stationary_tag_proof']='direct_source_and_cursor_movement'
-                audit.update(reference=price,cursor_values=[w1.text,w2.text])
-                need(number(mark[0])[0]==number(w1.text)[0], 'motion_original_mark_disagrees')
-                # Prove that the actual sampled text belongs to this axis label, not another
-                # number with the same value in another chart control.
-                need(any(m['text']==mark[0] and abs(m['x']-mark[1])<=1 and abs(m['y']-mark[2])<=1
-                         for m in frames['y1']['marks']), 'motion_original_mark_disagrees')
-                need(reference is None or number(reference)[0]==number(price)[0], 'motion_explicit_price_disagrees')
-                kept=[m for m in labels if tuple(m[:3])!=mark]
-                need(len(kept)<len(labels),'motion_original_mark_disagrees')
-                verification={}
-                result=axis_scale_live(frame,box,bounds,kept,reference=reference,cache=cache,
-                                       pointer_y=sample['pointer_y'],observe=verification.update,
-                                       timeout=ui.limited_timeout(1000*TIMEOUT)/1000)
-                audit['ocr_calls']+=verification.get('ocr_calls',0)
-                need(result is not None and number(result[0])[0]==number(price)[0],
-                     verification.get('condition','motion_axis_unverified'))
-                for s,word in [('y1',w1),('y2',w2)]:
-                    need(abs(result[1](float(number(word.text)[0]))-frames[s]['point'][1])<=MAX_TAG_RESIDUAL,
-                         'motion_cursor_scale_disagrees')
+                        price,w1,w2=_roles(frames,clip,bounds[2],receipt['tag_bands'][0],frame,cache,audit)
+                    except UnverifiedMotion as first:
+                        # Cursor attribution requires three real observations, an unchanged
+                        # phase axis and two independent numeric source events.
+                        if not (assisted and all(f.get('words') for f in frames.values())
+                                and frames['y1']['marks'] and frames['y2']['marks']
+                                and _axis_unchanged(frames,frame,clip,bounds) and eligible(frame,box,bounds,receipt)):
+                            raise
+                        audit['motion_condition']=str(first)
+                        question='identify_roles'
+                    else:
+                        audit.update(reference=price,cursor_values=[w1.text,w2.text])
+                        _confirm_original_marker(frames,mark,w1)
+                        need(reference is None or _agree(number(reference),number(price)), 'motion_explicit_price_disagrees')
+                        kept=[m for m in labels if tuple(m[:3])!=mark]
+                        need(len(kept)<len(labels),'motion_original_mark_disagrees')
+                        verification={}
+                        result=axis_scale_live(frame,box,bounds,kept,reference=reference,cache=cache,
+                            pointer_y=sample['pointer_y'],observe=verification.update,sidebar_levels=sidebar_levels,
+                            timeout=ui.limited_timeout(1000*TIMEOUT)/1000)
+                        audit['ocr_calls']+=verification.get('ocr_calls',0)
+                        if not result and assisted and eligible(frame,box,bounds,verification):
+                            receipt.update(verification)
+                            result=local_geometry()
+                        if result:
+                            need(_agree(number(result[0]),number(price)),'motion_stationary_tag_disagrees')
+                            _confirm_cursor_scale(frames,w1,w2,result)
+                            ui.limited_timeout(1)
+                            receipt.update((k,v) for k,v in verification.items()
+                                if k not in ('ocr_calls','ocr_elapsed_ms','elapsed_ms','pointer_evidence'))
+                            receipt['method']='tesseract'
+                            return publish(result,audit.get('stationary_tag_proof','identical_pixels'))
+                        need(assisted and eligible(frame,box,bounds,verification),
+                             verification.get('condition','motion_axis_unverified'))
+                        need(not optics.get('precision_unavailable'),'visual_source_precision_unavailable')
+                        # Label roles were solved, but the line/scale check remained open.
+                        question='trace_line'
+            need(assisted,'visual_source_unconfirmed')
+            if question!='identify_roles':
+                clip=_visual_crop(frame,box,bounds,source_surface)
+                crop=stack.enter_context(frame.crop((clip[0],clip[1],clip[0]+clip[2],clip[1]+clip[3])))
+                evidence={'off':{'image':crop}}
+            else:
+                evidence=frames
+            _unobstructed(page,box,clip)
+            local_remaining=ui.limited_timeout(1000*TIMEOUT)
+            local_deadline.close()
+            reply=_dispatch_question(phase,audit,advisor,evidence,question,sample,verify_epoch,
+                                     verify_vision_column,vision_spend,local_seconds=local_remaining/1000,
+                                     remaining_job=getattr(page,'__dict__',{}).get('visual_job_seconds_left'))
+            local_deadline.enter_context(ui.map_access_budget(ui.limited_timeout(local_remaining)/1000))
+            roles=reply.get('roles') or {}
+            need(isinstance(roles,dict),'vision_incomplete_reply')
+            if reply['status']=='needs_observation':
+                action=roles.get('next_observation')
+                audit['followup_action']=action
+                result=None
+                if action=='move_cursor' and not frames:
+                    with _timed(audit,'acquire_ms'):
+                        clip=_acquire(page,box,bounds,sample,guard,phase,emit,stack,frames,frame,audit,True)
+                    verify_epoch()
+                    with _timed(audit,'decode_ms'):
+                        raw_price,w1,w2=_roles(frames,clip,bounds[2],receipt['tag_bands'][0],frame,cache,audit)
+                        moving=[(m['text'],m['x'],m['y']) for m in frames['y1']['marks'] if m['text']==w1.text]
+                        kept=[m for m in labels if tuple(m[:3]) not in moving]
+                        fresh={}
+                        result=axis_scale_live(frame,box,bounds,kept,reference=reference,cache=cache,
+                            pointer_y=sample['pointer_y'],observe=fresh.update,sidebar_levels=sidebar_levels,
+                            timeout=ui.limited_timeout(1000*TIMEOUT)/1000)
+                        audit['ocr_calls']+=fresh.get('ocr_calls',0)
+                        if not result and eligible(frame,box,bounds,fresh):
+                            result=local_proof(frame,box,bounds,fresh,audit=optics,**proof_options)
+                        if result:
+                            need(_agree(number(result[0]),number(raw_price)),'motion_stationary_tag_disagrees')
+                            _confirm_cursor_scale(frames,w1,w2,result)
+                            audit['cursor_values']=[w1.text,w2.text]
+                elif action=='read_column_value':
+                    with _timed(audit,'acquire_ms'):
+                        explicit=_explicit_column_value(page,box,bounds,sample,guard,audit)
+                    if explicit is not None:
+                        verify_epoch()
+                        need(reference is None or _agree(number(explicit),number(reference)),'visual_explicit_price_disagrees')
+                        # A native labelled value may corroborate the printed precision;
+                        # it never replaces an unproved tag, cursor role, or physical scale.
+                        if mark is None:
+                            result=local_proof(frame,box,bounds,receipt,audit=optics,
+                                               **dict(proof_options,reference=explicit))
+                elif action=='widen_chart_region':
+                    # The largest permitted crop was already submitted; the local line
+                    # verifier already inspected the whole protected plot to its rail.
+                    raise UnverifiedMotion('vision_wider_region_unavailable')
+                need(result is not None,'vision_observation_inconclusive')
+                verify_vision_column()
+                return publish(result,'source_followup_observation')
+            need(roles.get('witness')==('fixed_tag_and_moving_cursor' if question=='identify_roles' else 'line_to_tag'),
+                 'vision_source_unconfirmed')
+            with _timed(audit,'decode_ms'):
+                confirmed_receipt=receipt
+                if question=='identify_roles':
+                    proposed=roles.get('fixed_tag')
+                    _,w1,w2=_corroborate_roles(reply,frames,clip,receipt['tag_bands'][0],proposed)
+                    _confirm_original_marker(frames,mark,w1)
+                    confirmed_receipt=dict(receipt,direct_marks=[m for m in receipt.get('direct_marks',[])
+                        if (m['text'],m['x'],m['y'])!=mark])
+                result=adjudicate(frame,box,bounds,confirmed_receipt,roles,clip=clip,audit=optics,**proof_options)
+                need(result is not None,'visual_source_precision_unavailable' if optics.get('precision_unavailable')
+                     else 'vision_source_unconfirmed')
+                if question=='identify_roles':
+                    _confirm_cursor_scale(frames,w1,w2,result)
+                elif mark is not None:
+                    need(_agree(number(result[0]),number(price)),'motion_stationary_tag_disagrees')
+                    _confirm_cursor_scale(frames,w1,w2,result)
             ui.limited_timeout(1)
-            audit.update(status='ok',condition='verified',last_step='complete')
-            # The phase readout accounts for its original OCR. Additional calls belong
-            # to the motion stage alone. Keep the original pointer conflict in its evidence.
-            receipt.update((name,value) for name,value in verification.items()
-                           if name not in ('ocr_calls','ocr_elapsed_ms','elapsed_ms','pointer_evidence'))
-            receipt['method']='tesseract'
-            return result
+            return publish(result,'source_corroborated_vision')
     except UnverifiedMotion as exc:
         audit['condition']=str(exc)
+        receipt['condition']=str(exc)
         return None
     except asyncio.CancelledError:
         audit['condition']='motion_cancelled'
@@ -581,7 +808,9 @@ def resolve(page,frame,box,bounds,labels,reference,sample,cache,receipt,mark,pha
         audit['condition']=getattr(exc,'basic_reason',None) or exc.reason or exc.code
         raise
     finally:
-        # Report exclusive pointer-wait, acquisition, and local decoding durations.
+        for dest,src in [('proof_condition','condition'),('line_row','row'),('verified_line_periods','verified_periods'),
+                         ('total_line_periods','full_periods'),('display_precision','display_precision')]:
+            if src in optics:audit[dest]=optics[src]
         audit['acquire_ms']=max(0,audit['acquire_ms']-audit['pointer_wait_ms'])
         audit.update(captures=len(frames),elapsed_ms=round(1000*(time.monotonic()-started)))
         emit('stage',audit)

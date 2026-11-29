@@ -67,7 +67,7 @@
     },
     "modern_map_axis_motion.py": {
       "path": "numeric_inputs/modern_map_axis_motion.py",
-      "sha256": "5055366b0a923fa957686dd8e50c2b447afdfeb29e79fe6ee31fe3bbaf181245"
+      "sha256": "4375651d234c5e661ed6105df26582c6e4ade3a836b63b7266d4a485a7400291"
     },
     "modern_map_axis_ocr.py": {
       "path": "numeric_inputs/modern_map_axis_ocr.py",
@@ -75,7 +75,7 @@
     },
     "modern_map_basic.py": {
       "path": "numeric_inputs/modern_map_basic.py",
-      "sha256": "c4637ff0fb7f716d82766d5012b042a66c1a1cf30a9527707a3cdaef7c7d355a"
+      "sha256": "e2887b60bc8aecf5550d09c82ff33d6d14b7abc9320686d2a85ea7f32fe52ae8"
     },
     "modern_map_basic_numbers.py": {
       "path": "numeric_inputs/modern_map_basic_numbers.py",
@@ -87,7 +87,7 @@
     },
     "modern_map_checkpoint.py": {
       "path": "numeric_inputs/modern_map_checkpoint.py",
-      "sha256": "18044821c8f770497f58d9926cb5a025c3ee19a5ef041985b79134b799d54b34"
+      "sha256": "f8d8d82ff90eee8c46b1633b9edefc19ad7eccea830f244b02178f43880dc1ac"
     },
     "modern_map_cursor.py": {
       "path": "numeric_inputs/modern_map_cursor.py",
@@ -119,7 +119,7 @@
     },
     "modern_map_task.py": {
       "path": "numeric_inputs/modern_map_task.py",
-      "sha256": "446fa9e7f60e6d1a3543bf0d61903e3bb5fcbad13572a303826d6194fe6ac4f6"
+      "sha256": "058e83c9eaad4bc26031b50c9a6a08db20af6a90cca5b39e50172d80259359b8"
     },
     "modern_map_tooltip.py": {
       "path": "numeric_inputs/modern_map_tooltip.py",
@@ -127,7 +127,11 @@
     },
     "modern_map_vision.py": {
       "path": "numeric_inputs/modern_map_vision.py",
-      "sha256": "5d76be2dc6e00a457f8dbfcb50a76fc03579364debf9d46952bf3465b59d7719"
+      "sha256": "0d4e3f9090a29843d87ff39a14f29493e2af47b777bd5d23158b26cb19c4eb06"
+    },
+    "modern_map_visual_proof.py": {
+      "path": "numeric_inputs/modern_map_visual_proof.py",
+      "sha256": "1dc3ef33a271a8ad8b70bca50daa0e3cfa2a5936109e56c3fbbb3b580f4e30ca"
     },
     "price_detail_input.py": {
       "path": "runtime/price_detail_input.py",

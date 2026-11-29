@@ -67,6 +67,7 @@ async def lane(reader, writer, context, account, directory, index=0):
             def capture(s, m, t, image, *, observe, base_only):
                 assert base_only
                 page.price_role_advisor=ask_price_roles
+                page.visual_job_seconds_left=lambda:max(0,job_timeout.when()-loop_clock())
                 def market_event(kind, data):
                     nonlocal reading, failure_stage, same_document_after_failure
                     if kind == 'observation_restart':
@@ -101,7 +102,8 @@ async def lane(reader, writer, context, account, directory, index=0):
             error = None
             retire = False
             try:
-                async with asyncio.timeout(MAP_TIMEOUT):
+                loop_clock=asyncio.get_running_loop().time
+                async with asyncio.timeout(MAP_TIMEOUT) as job_timeout:
                     account.allowed()
                     if not context.raw.browser.is_connected():
                         raise StageFailure('source_capture_failed')

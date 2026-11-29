@@ -12,16 +12,23 @@ import time
 HOST = 'trade-plan-pad.lovable.app'
 PATH = '/api/coinglass-price-labels'
 MAX_BODY = 800000
+CALLBACK_TIMEOUT_SECONDS = 8
 STATES = ('y1','y2','off')
+QUESTIONS = {'trace_line': ('off',), 'read_tag': ('off',), 'identify_roles': STATES}
 
 
-def frame_payload(frames, phase, column):
+def frame_payload(frames, phase, column, question=None):
     """Encode the same inspected chart pixels without browser chrome or image metadata."""
+    if question is not None and question not in QUESTIONS:
+        return None
+    states = QUESTIONS[question] if question is not None else STATES
+    if not all(state in frames and 'image' in frames[state] for state in states):
+        return None
     width,height = frames['off']['image'].size
     if phase not in ('opening','closing') or not 16<width<=450 or not 32<height<=1400:
         return None
     encoded=[]
-    for state in STATES:
+    for state in states:
         im=frames[state]['image']
         if im.size!=(width,height) or im.mode!='RGB':
             return None
@@ -32,9 +39,12 @@ def frame_payload(frames, phase, column):
             return None
         encoded.append(dict(state=state,sha256=hashlib.sha256(png).hexdigest(),
                             png=base64.b64encode(png).decode('ascii')))
-    if len({f['sha256'] for f in encoded})!=3:
+    if len({f['sha256'] for f in encoded}) != len(states):
         return None
-    return dict(stage=phase,column=column,width=width,height=height,frames=encoded)
+    result = dict(stage=phase,column=column,width=width,height=height,frames=encoded)
+    if question is not None:
+        result['question'] = question
+    return result
 
 
 async def ask_parent(reader, writer, evidence):
@@ -54,7 +64,10 @@ def server_read(row, evidence):
     key=os.getenv('COINGLASS_COLLECTOR_TOKEN','')
     if len(key)<32:
         return {'status':'service_unavailable'}
-    if not isinstance(evidence, dict) or set(evidence)!= {'stage','column','width','height','frames'}:
+    keys = {'stage','column','width','height','frames'}
+    if not isinstance(evidence, dict) or set(evidence) not in (keys, keys | {'question'}):
+        return {'status':'invalid_evidence'}
+    if 'question' in evidence and evidence['question'] not in QUESTIONS:
         return {'status':'invalid_evidence'}
     job=str(row['id'])
     payload=dict(evidence,job=job,cycle=str(row['fixed_cycle_id']),symbol=row['symbol'],
@@ -65,26 +78,34 @@ def server_read(row, evidence):
     binding=hashlib.sha256(data).hexdigest()
     ts=str(int(time.time()))
     mac=hmac.digest(key.encode(),f'coinglass-price-labels-v1\n{ts}\n{binding}'.encode(),'sha256').hex()
-    client=HTTPSConnection(HOST,timeout=8)
+    client=HTTPSConnection(HOST,timeout=CALLBACK_TIMEOUT_SECONDS)
     try:
         client.request('POST',PATH,body=data,headers={'Content-Type':'application/json',
                        'X-DH-Time':ts,'X-DH-Signature':mac})
         response=client.getresponse()
         raw=response.read(8193)
         if len(raw)>8192 or response.status!=200:
-            return {'status':'callback_unavailable'}
+            return {'status':'invalid_evidence' if response.status == 400 else 'callback_unavailable'}
         reply=json.loads(raw)
-        if any(reply.get(key)!=v for key,v in dict(job=job,cycle=payload['cycle'],binding=binding,
-                stage=payload['stage'],column=payload['column']).items()):
+        expected = dict(job=job, cycle=payload['cycle'], binding=binding,
+                        stage=payload['stage'], column=payload['column'])
+        if 'question' in evidence:
+            expected['question'] = evidence['question']
+        if not isinstance(reply, dict) or any(reply.get(k) != v for k,v in expected.items()):
             return {'status':'stale_or_unbound_reply'}
-        allowed={'assigned','unknown','invalid_evidence','incomplete_reply','provider_unavailable',
-                 'service_unavailable','already_reserved_or_budget_exhausted','reservation_unavailable',
-                 'budget_insufficient'}
-        result={k:reply.get(k) for k in ('status','roles','usage')}
-        if result['status'] not in allowed:
+        allowed = {'assigned','unknown','needs_observation','invalid_evidence','incomplete_reply',
+                   'provider_unavailable','provider_timeout','provider_rate_limited','provider_quota',
+                   'service_unavailable','already_reserved_or_budget_exhausted','reservation_unavailable',
+                   'budget_insufficient','budget_exhausted','job_already_reserved','receipt_unavailable'}
+        if reply.get('status') not in allowed:
             return {'status':'incomplete_reply'}
-        print('COINGLASS_PRICE_VISION '+json.dumps(dict(job_id=job,cycle=payload['cycle'],stage=payload['stage'],
-              column=payload['column'],binding=binding,status=result['status'],usage=result['usage'])),flush=True)
+        result = {k: reply.get(k) for k in ('status', 'roles', 'usage')}
+        if 'question' in evidence:
+            result.update(expected)
+            for k in ('model','elapsed_ms','http_status','provider_request_id'):
+                result[k] = reply.get(k)
+        print('COINGLASS_PRICE_VISION '+json.dumps(dict(expected,job_id=job,status=result['status'],usage=result['usage'],
+              elapsed_ms=reply.get('elapsed_ms'),http_status=reply.get('http_status'))),flush=True)
         return result
     except (HTTPException,ValueError,OSError,TimeoutError):
         return {'status':'callback_unavailable'}
