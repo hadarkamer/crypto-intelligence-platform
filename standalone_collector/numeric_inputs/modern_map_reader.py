@@ -478,6 +478,15 @@ def open_verified_map(page, symbol, model, timeframe, *, guard=None, observe=Non
         values = (side['raw_price_step'], side['raw_above_total'], side['raw_below_total'], level)
         return (selected, side, values, plot)
 
+    @contextmanager
+    def measure_preparation(name):
+        started = time.monotonic_ns()
+        try:
+            yield
+        finally:
+            if observe:
+                observe('preparation_timing', dict(name=name, elapsed_ms=(time.monotonic_ns()-started)/1e6))
+
     def settled(current_model, expected_range, previous=None, *, changed_model=False, requested=False):
         last = None
         def read():
@@ -497,7 +506,8 @@ def open_verified_map(page, symbol, model, timeframe, *, guard=None, observe=Non
                     and _plot_distance(prior[3], frame[3]) <= 1):
                 return frame
             return None
-        return wait_for(page, read, timeout=24, requested=requested)
+        with measure_preparation('plot_settling'):
+            return wait_for(page, read, timeout=24, requested=requested)
 
     try:
         if verify_selected_only:
@@ -513,7 +523,8 @@ def open_verified_map(page, symbol, model, timeframe, *, guard=None, observe=Non
             raise StageFailure('source_navigation_changed')
         response = None
         if first_document:
-            response = page.goto(entry,wait_until='domcontentloaded',timeout=limited_timeout(40000))
+            with measure_preparation('document_navigation'):
+                response = page.goto(entry,wait_until='domcontentloaded',timeout=limited_timeout(40000))
         if response and page.url == entry:
             if response.status == 429:
                 from dedicated_login_form import retry_after_seconds

@@ -34,6 +34,7 @@ async def capabilities(request, active, store_ready):
     result = {'ok': bool(ready), 'fixed_cycle_id_supported': bool(ready)}
     if ready:
         result.update(fixed_followup_supported=True,requested_targets_supported=True,
+                      fixed_model_lanes_supported=True,
                       supported_models=MODELS,supported_timeframes=TIMEFRAMES,
                       supported_symbols=SYMBOLS, numeric_reader='coinglass.basic.v1',
                       acceptance='verified_basic', worker_concurrency=2,
@@ -52,7 +53,8 @@ def initialize(c):
         ADD COLUMN IF NOT EXISTS fixed_cycle_id uuid,
         ADD COLUMN IF NOT EXISTS followup_of uuid,
         ADD COLUMN IF NOT EXISTS followup_targets text[],
-        ADD COLUMN IF NOT EXISTS fixed_worker_guard jsonb""")
+        ADD COLUMN IF NOT EXISTS fixed_worker_guard jsonb,
+        ADD COLUMN IF NOT EXISTS fixed_model_lanes boolean NOT NULL DEFAULT false""")
     c.execute("""CREATE UNIQUE INDEX IF NOT EXISTS ai_collection_bridge_legacy_active_model_tf
         ON public.ai_collection_bridge_jobs(heatmap_model,timeframe)
         WHERE fixed_cycle_id IS NULL AND status IN ('queued','running')""")
@@ -83,7 +85,8 @@ def earlier_fixed_head(c):
 def validated_identity(store, body):
     from collection_bridge import BridgeError
     fields = {'fixed_cycle_id','request_id','symbol','attempt','timeframe'}
-    if set(body) not in (fields, fields | {'followup_of','followup_targets'}, fields | {'requested_targets'}):
+    if set(body) not in (fields, fields | {'followup_of','followup_targets'},
+                         fields | {'requested_targets'}, fields | {'requested_targets','parallel_models'}):
         raise BridgeError('invalid_request','Invalid fixed-cycle fields')
     try:
         cycle = UUID(body['fixed_cycle_id'])
@@ -113,7 +116,11 @@ def validated_identity(store, body):
                 or len(set(targets)) != len(targets) or f'{symbol}:{store.heatmap_model}:{tf}' not in targets):
             raise BridgeError('invalid_fixed_cycle','Invalid target manifest')
         targets = [key for key in universe if key in targets]
-    return cycle,rid,symbol,tf,parent,targets
+    model_lanes = 'parallel_models' in body
+    if model_lanes and (body['parallel_models'] is not True or
+                        set(targets) != {f'{symbol}:{model}:{interval}' for model in MODELS for interval in TIMEFRAMES}):
+        raise BridgeError('invalid_fixed_cycle','Parallel models require all twelve maps for one coin')
+    return cycle,rid,symbol,tf,parent,targets,model_lanes
 
 
 def view(row):
@@ -215,15 +222,17 @@ async def history_handler(request, store):
     return web.json_response({'cycle_id':key,'jobs':jobs,**scope},headers={'Cache-Control':'no-store'})
 
 
-def previous(c, store, cycle, rid, symbol, tf, parent, targets):
+def previous(c, store, cycle, rid, symbol, tf, parent, targets, model_lanes):
     from collection_bridge import BridgeError
-    row = c.execute("""SELECT j.id,j.fixed_cycle_id,j.followup_of,j.followup_targets,j.logical_request_id,j.symbol,j.attempt,
+    row = c.execute("""SELECT j.id,j.fixed_cycle_id,j.followup_of,j.followup_targets,j.logical_request_id,j.symbol,j.attempt,j.fixed_model_lanes,
             j.heatmap_model,j.timeframe,j.status,j.result,j.error_code
         FROM public.ai_collection_bridge_requests r
         JOIN public.ai_collection_bridge_jobs j ON j.id=r.job_id WHERE r.id=%s""",(rid,)).fetchone()
     if row and (row['fixed_cycle_id'],row['logical_request_id'],row['symbol'],row['heatmap_model'],row['timeframe'],
                 row['followup_of'],row['followup_targets']) != (cycle,rid,symbol,store.heatmap_model,tf,parent,targets):
         raise BridgeError('idempotency_conflict','Request id belongs to another map or protocol',409)
+    if row and parent is None and row['fixed_model_lanes'] != model_lanes:
+        raise BridgeError('idempotency_conflict','Cycle already has a different lane layout',409)
     if row and row['status']=='failed':
         row.update(failure_cause(c,[row['id']]).get(row['id'],{}))
     return view(row) if row else None
@@ -236,7 +245,7 @@ def existing(store, identity):
 
 def insert(store, identity):
     from collection_bridge import BridgeError, CREATE_LOCK
-    cycle,rid,symbol,tf,parent,targets = identity
+    cycle,rid,symbol,tf,parent,targets,model_lanes = identity
     with store.connect() as c:
         c.execute('SELECT pg_advisory_xact_lock(%s)',(CREATE_LOCK,))
         saved = previous(c,store,*identity)
@@ -244,9 +253,10 @@ def insert(store, identity):
         scope = c.execute("""SELECT EXISTS (SELECT FROM public.ai_collection_bridge_jobs
                 WHERE fixed_cycle_id=%s AND symbol=%s AND heatmap_model=%s AND timeframe=%s) AS duplicate,
                 EXISTS (SELECT FROM public.ai_collection_bridge_jobs WHERE fixed_cycle_id=%s AND
-                    (followup_of IS DISTINCT FROM %s::uuid OR followup_targets IS DISTINCT FROM %s::text[])) AS other_plan,
+                    (followup_of IS DISTINCT FROM %s::uuid OR followup_targets IS DISTINCT FROM %s::text[]
+                      OR (%s::uuid IS NULL AND fixed_model_lanes IS DISTINCT FROM %s))) AS other_plan,
                 EXISTS (SELECT FROM public.ai_collection_bridge_jobs WHERE followup_of=%s) AS superseded""",
-                (cycle,symbol,store.heatmap_model,tf,cycle,parent,targets,cycle)).fetchone()
+                (cycle,symbol,store.heatmap_model,tf,cycle,parent,targets,parent,model_lanes,cycle)).fetchone()
         if scope['duplicate']:
             raise BridgeError('idempotency_conflict','Map already belongs to a request in this cycle',409)
         if scope['other_plan']:
@@ -262,11 +272,12 @@ def insert(store, identity):
                 (symbol,store.heatmap_model,tf)).fetchone():
             raise BridgeError('map_in_progress','This map already has an active cycle',409)
         if parent:
-            root = c.execute("""SELECT followup_of,followup_targets FROM public.ai_collection_bridge_jobs
+            root = c.execute("""SELECT followup_of,followup_targets,fixed_model_lanes FROM public.ai_collection_bridge_jobs
                     WHERE fixed_cycle_id=%s ORDER BY created_at,id LIMIT 1""",(parent,)).fetchone()
             if root and (root['followup_of'] is not None or
                          (root['followup_targets'] is not None and not set(targets).issubset(root['followup_targets']))):
                 raise BridgeError('invalid_fixed_cycle','Follow-up targets must belong to the original cycle',409)
+            model_lanes = bool(root and root['fixed_model_lanes'])
             original = c.execute("""SELECT id,status FROM public.ai_collection_bridge_jobs
                 WHERE (fixed_cycle_id=%s OR followup_of=%s) AND symbol=%s AND heatmap_model=%s AND timeframe=%s
                 AND status IN ('ready','queued','running')
@@ -293,10 +304,10 @@ def insert(store, identity):
                 AND (fixed_worker_guard IS NULL OR NOT EXISTS (SELECT 1 FROM public.ai_collection_bridge_jobs live
                     WHERE live.fixed_cycle_id=expired.fixed_cycle_id AND live.status IN ('queued','running')))""")
         row = c.execute("""INSERT INTO public.ai_collection_bridge_jobs
-            (id,logical_request_id,fixed_cycle_id,symbol,heatmap_model,timeframe,followup_of,followup_targets,attempt,status)
-            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,1,'queued')
+            (id,logical_request_id,fixed_cycle_id,symbol,heatmap_model,timeframe,followup_of,followup_targets,attempt,status,fixed_model_lanes)
+            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,1,'queued',%s)
             RETURNING id,logical_request_id,symbol,heatmap_model,timeframe,attempt,status,result,error_code""",
-            (uuid4(),rid,cycle,symbol,store.heatmap_model,tf,parent,targets)).fetchone()
+            (uuid4(),rid,cycle,symbol,store.heatmap_model,tf,parent,targets,model_lanes)).fetchone()
         c.execute("""INSERT INTO public.ai_collection_bridge_requests(id,timeframe,job_id,heatmap_model)
                      VALUES(%s,%s,%s,%s)""",(rid,tf,row['id'],store.heatmap_model))
         return view(row)

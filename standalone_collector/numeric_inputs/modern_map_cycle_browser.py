@@ -7,12 +7,14 @@ import asyncio
 from contextlib import contextmanager
 from contextvars import copy_context, ContextVar
 from inspect import isawaitable
+from time import monotonic_ns
 
 from greenlet import getcurrent, greenlet
 from model1_execution import StageFailure
 
 
 _ACCESS = ContextVar("coinglass_cycle_access",default=None)
+pointer_timing = ContextVar("coinglass_cycle_pointer_timing", default=None)
 
 
 def wait(value):
@@ -71,12 +73,17 @@ class SharedPointer:
         async def acquire():
             async with asyncio.timeout(timeout):
                 await self.lock.acquire()
+        started = monotonic_ns()
         try:
             wait(acquire())
         except TimeoutError as exc:
             if access:
                 access()
             raise StageFailure('source_timeout') from exc
+        finally:
+            report = pointer_timing.get()
+            if report:
+                report(monotonic_ns() - started)
         self.owner = owner
         try:
             if access:

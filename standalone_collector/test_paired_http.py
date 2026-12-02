@@ -411,3 +411,59 @@ class ProtocolHTTP(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rows),6)
         self.assertEqual([r['job_id'] for r in rows if r['status']=='failed'],[jobs['ETH:1:12H']])
         self.assertEqual(sum(r['status']=='ready' for r in rows),5)
+
+    async def test_parallel_coin_routes_each_model_to_its_own_lane(self):
+        from importlib import import_module
+        import threading
+        from types import SimpleNamespace
+
+        from numeric_inputs import scoped_dispatch
+
+        ranges = ('12H', '24H', '48H', '1W')
+        targets = [f'ETH:{model}:{tf}' for model in (1, 2, 3) for tf in ranges]
+        jobs = {}
+        for key in reversed(targets):
+            symbol, model, tf = key.split(':')
+            body = dict(self.fixed(symbol, tf), requested_targets=targets, parallel_models=True)
+            response = await self.client.post(f'/api/collection/model{model}/jobs', json=body, headers=self.auth)
+            self.assertEqual(response.status, 202, await response.json())
+            jobs[key] = (await response.json())['job_id']
+        # A client cannot change the lane arrangement after the first admission.
+        wrong = dict(self.fixed('ETH', '12H'), requested_targets=targets)
+        await self.post(wrong, 409)
+        reservation = scoped_dispatch.reserve(self.store)
+
+        paths = [str(HERE/'numeric_integration'), str(HERE/'numeric_inputs'), *sys.path]
+        settings = {'COINGLASS_VERIFIED_SYMBOLS': 'BTC,ETH',
+                    'COINGLASS_CYCLE_FIXED_SYMBOLS': 'BTC,ETH', 'COINGLASS_CYCLE_TABS': '2'}
+        reads = [[], [], []]
+        first_models = set()
+        first_wave = asyncio.Event()
+        with patch.object(sys, 'path', paths), patch.dict(os.environ, settings):
+            worker = import_module('modern_map_cycle')
+            entry = import_module('scoped_entry')
+
+            async def local_source(_, index, row):
+                key = f"{row['symbol']}:{row['heatmap_model']}:{row['timeframe']}"
+                self.assertEqual(str(row['id']), jobs[key])
+                reads[index].append(key)
+                if row['timeframe'] == '12H':
+                    first_models.add(row['heatmap_model'])
+                    if len(first_models) == 3:
+                        first_wave.set()
+                    await first_wave.wait()
+                if key == 'ETH:2:24H':
+                    raise worker.StageFailure('source_not_readable')
+                return {'fixture': key}, b'fixture'
+
+            owner = SimpleNamespace(connection_guard=threading.RLock())
+            with patch.object(worker.ManagedSession, 'from_environment', return_value=owner), \
+                 patch.object(entry, 'canonical_status', return_value={'code': 'ready'}), \
+                 patch.object(worker.QueueDrain, 'process', local_source):
+                self.assertEqual(await asyncio.wait_for(
+                    worker.run_scoped_cycle(self.store, self.cycle, reservation[2]), 8), 'completed')
+        self.assertEqual(reads, [targets[:4], targets[4:8], targets[8:]])
+        rows = scoped_http.cycle_history(self.store, self.cycle)
+        self.assertEqual(len(rows), 12)
+        self.assertEqual([r['job_id'] for r in rows if r['status'] == 'failed'], [jobs['ETH:2:24H']])
+        self.assertEqual(sum(r['status'] == 'ready' for r in rows), 11)

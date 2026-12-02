@@ -291,6 +291,7 @@ class QueueDrain:
         self.followup_targets = row.get('followup_targets')
         self.receipt_recovery = bool(row.get('receipt_recovery'))
         self.fixed_symbols = fixed_symbols if self.cycle_id and not self.receipt_recovery else ()
+        self.model_lanes = bool(row.get('fixed_model_lanes') and self.fixed_symbols)
         self.run_timeout = None
         if self.fixed_symbols:
             # Leave thirty seconds for owned page, process and database cleanup.
@@ -333,7 +334,9 @@ class QueueDrain:
         async with self.database:
             if self.closed or self.count >= MAX_JOBS or (self.receipt_recovery and self.first is None):
                 return None
-            if self.first is not None and (symbol is None or self.first['symbol'] == symbol):
+            if self.first is not None and (symbol is None or self.first['symbol'] == symbol) and (
+                    model is None or self.first['heatmap_model'] == model) and (
+                    timeframe is None or self.first['timeframe'] == timeframe):
                 row,self.first = self.first,None
             elif symbol is not None:
                 row = await asyncio.to_thread(next_claim, self.held, self.owner.connection_guard,
@@ -355,6 +358,22 @@ class QueueDrain:
         # Keep the same tab open while its next expected ledger entry arrives.
         from symbol_jobs import BASIC_RANGES
         symbol = self.fixed_symbols[index]
+        if self.model_lanes:
+            model = index + 1
+            remaining = {key for key in self.followup_targets or ()
+                         if key.startswith(f'{symbol}:{model}:')}
+            deadline = monotonic() + FIXED_IDLE_SECONDS
+            while remaining and not self.closed:
+                row = await self.claim(symbol, model)
+                if row:
+                    remaining.discard(f"{symbol}:{model}:{row['timeframe']}")
+                    yield row
+                    deadline = monotonic() + FIXED_IDLE_SECONDS
+                elif monotonic() >= deadline:
+                    break
+                else:
+                    await asyncio.sleep(1)
+            return
         if self.followup_targets:
             remaining = {key for key in self.followup_targets if key.startswith(symbol + ':')}
             # A prior target can be recovered by the worksheet before its POST.
@@ -581,6 +600,8 @@ async def run_scoped_cycle(store, cycle_id=None, token=None, report=None):
                 await asyncio.to_thread(finish_claim,store,row,None,None,code)
                 await asyncio.to_thread(close_blocked_queue,held,nullcontext(),row['fixed_cycle_id'],code)
                 return code
+        if row.get('fixed_model_lanes') and not row.get('receipt_recovery'):
+            width, fixed_symbols = 3, (row['symbol'],) * 3
         with tempfile.TemporaryDirectory(prefix='coinglass-cycle-') as tmp:
             await QueueDrain(store,held,row,Path(tmp),width,fixed_symbols,report=report).run()
         return 'completed'

@@ -11,7 +11,7 @@ from uuid import UUID
 from weakref import WeakValueDictionary
 
 from model1_execution import AD_HOSTS, StageFailure
-from modern_map_cycle_browser import ReaderPageAPI, SharedAccount, run_reader, wait
+from modern_map_cycle_browser import ReaderPageAPI, SharedAccount, pointer_timing, run_reader, wait
 from modern_map_task import _process_basic_btc, check_ocr_runtime
 
 MAP_TIMEOUT = 300
@@ -29,12 +29,11 @@ async def read(stream):
     return json.loads(line)
 
 
-async def lane(reader, writer, context, account, directory, index=0):
+async def lane(reader, writer, context, account, directory, index=0, page=None, initial_open_ms=None):
     """A tab is reused only after its own job is closed and independently acknowledged."""
     from dedicated_map_flow import MapTarget
     from modern_map_basic_numbers import basic_target, coin_map_url
-    page = None
-    page_number = 0
+    page_number = int(page is not None)
     try:
         while msg := await read(reader):
             trace_source = len(msg) == 5 and msg[-1] == 'trace_source'
@@ -45,13 +44,13 @@ async def lane(reader, writer, context, account, directory, index=0):
             reading = False
             failure_stage = None
             same_document_after_failure = False
-            def source_event(event):
+            def source_event(event, **details):
                 if not trace_source:
                     return
                 print('COINGLASS_CYCLE_SOURCE '+json.dumps(dict(
                     job_id=job, symbol=symbol, model=model, timeframe=timeframe, tab_index=index,
                     browser_child_pid=os.getpid(), page_number=page_number, event=event,
-                    monotonic_ns=time.monotonic_ns(), unix_ns=time.time_ns()),separators=(',',':')),flush=True)
+                    monotonic_ns=time.monotonic_ns(), unix_ns=time.time_ns(), **details),separators=(',',':')),flush=True)
             async def save(action):
                 await write(writer, ['save', action.decode('ascii')])
                 if (await read(reader)) != 'committed':
@@ -70,6 +69,9 @@ async def lane(reader, writer, context, account, directory, index=0):
                 page.visual_job_seconds_left=lambda:max(0,job_timeout.when()-loop_clock())
                 def market_event(kind, data):
                     nonlocal reading, failure_stage, same_document_after_failure
+                    if kind == 'preparation_timing':
+                        source_event('preparation_stage', stage=data['name'], elapsed_ms=data['elapsed_ms'])
+                        return
                     if kind == 'observation_restart':
                         failure_stage = None
                         same_document_after_failure = False
@@ -87,6 +89,11 @@ async def lane(reader, writer, context, account, directory, index=0):
                         if range_matches(t,label) and (value is None or re.fullmatch('[a-zA-Z0-9 ._-]{1,32}',value)):
                             print('COINGLASS_CYCLE_RANGE '+json.dumps(dict(job_id=job,label=label,value=value)),flush=True)
                     else:
+                        if kind == 'stage' and not reading and data.get('name') in (
+                            'map_access', 'map_navigation', 'basic_identity_start', 'chart_readiness',
+                            'wait_for_stable_chart', 'capture_chart_and_controls', 'source_layout',
+                        ):
+                            source_event('preparation_stage', stage=data['name'], elapsed_ms=data.get('elapsed_ms'))
                         if kind == 'stage' and data.get('status') == 'ok':
                             name = data.get('name')
                             if name == 'basic_identity_start':
@@ -101,16 +108,22 @@ async def lane(reader, writer, context, account, directory, index=0):
                 return wait(account.read(page, MapTarget(s,m,t), image, market_event))
             error = None
             retire = False
+            waits = []
+            timing = pointer_timing.set(waits.append if trace_source else None)
             try:
                 loop_clock=asyncio.get_running_loop().time
                 async with asyncio.timeout(MAP_TIMEOUT) as job_timeout:
                     account.allowed()
                     if not context.raw.browser.is_connected():
                         raise StageFailure('source_capture_failed')
+                    if initial_open_ms is not None:
+                        source_event('page_open', elapsed_ms=initial_open_ms)
+                        initial_open_ms = None
                     if page is None:
+                        opening = time.monotonic_ns()
                         page = context.wrap(await context.raw.new_page())
                         page_number += 1
-                        source_event('page_open')
+                        source_event('page_open', elapsed_ms=(time.monotonic_ns()-opening)/1e6)
                     await run_reader(_process_basic_btc, root, job, lambda action: wait(save(action)),
                         base_only=True, target=(symbol, model, timeframe), capture_fn=capture)
             except Exception as failure:
@@ -158,6 +171,9 @@ async def lane(reader, writer, context, account, directory, index=0):
                     page = None
                 if not context.raw.browser.is_connected():
                     retire = True
+            finally:
+                pointer_timing.reset(timing)
+                source_event('pointer_timing', wait_ms=round(sum(waits)/1e6,3), acquisitions=len(waits))
             await write(writer, ['retire' if retire else 'done', error])
             if retire:
                 return
@@ -217,9 +233,16 @@ async def serve(folder, fds):
             context = ReaderPageAPI(raw, cache)
             cache[raw] = context
             account = SharedAccount(context, session)
+            async def open_page():
+                started = time.monotonic_ns()
+                page = context.wrap(await raw.new_page())
+                return page, (time.monotonic_ns()-started)/1e6
+
+            pages = (await asyncio.gather(*(open_page() for _ in streams))
+                     if len(streams) == 3 else [(None, None)] * len(streams))
             async with asyncio.TaskGroup() as group:
-                for index,(reader, writer) in enumerate(streams):
-                    group.create_task(lane(reader,writer,context,account,folder,index))
+                for index, ((reader, writer), (page, open_ms)) in enumerate(zip(streams, pages)):
+                    group.create_task(lane(reader,writer,context,account,folder,index,page,open_ms))
         finally:
             await run_reader(session.finish,context)
 

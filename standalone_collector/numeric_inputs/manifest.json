@@ -95,7 +95,7 @@
     },
     "modern_map_cycle_browser.py": {
       "path": "numeric_inputs/modern_map_cycle_browser.py",
-      "sha256": "2da1ea2c52a4c77f2bcdf892da94c1019de052f8f15e5511ae07f7a0b2db3198"
+      "sha256": "53ecb87cdcea023ff4c1e1cbf05bf9a4c1a2c3dc6c56e8e762b0cc49a71a762f"
     },
     "modern_map_evidence.py": {
       "path": "numeric_inputs/modern_map_evidence.py",
@@ -111,7 +111,7 @@
     },
     "modern_map_reader.py": {
       "path": "numeric_inputs/modern_map_reader.py",
-      "sha256": "3ae37c73e457ee7ae8a551ba837a899511d5e348c9b37100d78f97267f5cedc5"
+      "sha256": "0cdf193ae818ec8c788a474a85e82fc30cbe21ce12a1127760fa30586680740d"
     },
     "modern_map_surface.py": {
       "path": "numeric_inputs/modern_map_surface.py",
