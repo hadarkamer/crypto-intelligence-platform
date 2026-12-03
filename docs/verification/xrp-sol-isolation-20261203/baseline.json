@@ -1,0 +1,651 @@
+{
+  "version": "recovery-isolation-postgres-v1",
+  "production_requests": 0,
+  "clock": "Advances 75ms per controlled read (20s in the slow-provider test) plus explicit cycle/budget waits; CPU/wall are actual local runtime.",
+  "policy": {
+    "maximum": 1200,
+    "background": 800,
+    "window_ms": 69000
+  },
+  "tests": [
+    {
+      "test": "test_account_event_reobserves_then_protects_after_restart_and_lost_reply",
+      "cycles": [
+        {
+          "started_ms": 1795239493508,
+          "elapsed_ms": 376,
+          "reads": 5,
+          "attempt_weight": 122,
+          "confirmed_response_weight": 122,
+          "cpu_ms": 45.02896700000003,
+          "wall_ms": 480.43348800274543,
+          "peak_rss_kib": 45516
+        },
+        {
+          "started_ms": 1795239494885,
+          "elapsed_ms": 300,
+          "reads": 4,
+          "attempt_weight": 144,
+          "confirmed_response_weight": 45,
+          "cpu_ms": 39.36524600000002,
+          "wall_ms": 314.91187299980083,
+          "peak_rss_kib": 45772
+        },
+        {
+          "started_ms": 1795239496185,
+          "elapsed_ms": 225,
+          "reads": 3,
+          "attempt_weight": 142,
+          "confirmed_response_weight": 43,
+          "cpu_ms": 35.17693500000002,
+          "wall_ms": 312.56219900387805,
+          "peak_rss_kib": 45772
+        }
+      ],
+      "attempted_reads": 12,
+      "successful_reads": 12,
+      "conservative_attempt_weight": 408,
+      "confirmed_response_weight": 210,
+      "attempted_actions": 1,
+      "attempted_action_weight": 1,
+      "cpu_ms": 241.569726,
+      "wall_ms": 1442.7773970019189,
+      "peak_rss_kib": 45900,
+      "venue_actions": [
+        {
+          "symbol": "XRP",
+          "operation": "ENTRY",
+          "leg": "ENTRY",
+          "request_id": "e8b0ba1a933760f6c4144a2a48148593ef608a767fcb514f15e713253e5004d2"
+        }
+      ],
+      "durable_requests": [
+        {
+          "symbol": "XRP",
+          "leg": "STOP",
+          "phase": "ABORTED_UNSENT",
+          "reason": "ACCOUNT_ACTIVITY_CHANGED_REOBSERVE_BEFORE_EXIT"
+        },
+        {
+          "symbol": "XRP",
+          "leg": "ENTRY",
+          "phase": "OBSERVED",
+          "reason": null
+        }
+      ]
+    },
+    {
+      "test": "test_actionable_protection_precedes_independent_entry",
+      "cycles": [
+        {
+          "started_ms": 1795239493508,
+          "elapsed_ms": 376,
+          "reads": 5,
+          "attempt_weight": 122,
+          "confirmed_response_weight": 122,
+          "cpu_ms": 44.288790999999996,
+          "wall_ms": 469.3938350028475,
+          "peak_rss_kib": 45900
+        },
+        {
+          "started_ms": 1795239494885,
+          "elapsed_ms": 300,
+          "reads": 4,
+          "attempt_weight": 144,
+          "confirmed_response_weight": 45,
+          "cpu_ms": 96.05963100000004,
+          "wall_ms": 413.4690999999293,
+          "peak_rss_kib": 46028
+        }
+      ],
+      "attempted_reads": 9,
+      "successful_reads": 9,
+      "conservative_attempt_weight": 266,
+      "confirmed_response_weight": 167,
+      "attempted_actions": 1,
+      "attempted_action_weight": 1,
+      "cpu_ms": 166.28685999999993,
+      "wall_ms": 981.3855970060104,
+      "peak_rss_kib": 46028,
+      "venue_actions": [
+        {
+          "symbol": "XRP",
+          "operation": "ENTRY",
+          "leg": "ENTRY",
+          "request_id": "e8b0ba1a933760f6c4144a2a48148593ef608a767fcb514f15e713253e5004d2"
+        }
+      ],
+      "durable_requests": [
+        {
+          "symbol": "XRP",
+          "leg": "STOP",
+          "phase": "ABORTED_UNSENT",
+          "reason": "ACCOUNT_ACTIVITY_CHANGED_REOBSERVE_BEFORE_EXIT"
+        },
+        {
+          "symbol": "XRP",
+          "leg": "ENTRY",
+          "phase": "OBSERVED",
+          "reason": null
+        }
+      ]
+    },
+    {
+      "test": "test_both_xrp_formulas_remain_locally_blocked",
+      "cycles": [
+        {
+          "started_ms": 1795239493508,
+          "elapsed_ms": 376,
+          "reads": 5,
+          "attempt_weight": 122,
+          "confirmed_response_weight": 122,
+          "cpu_ms": 44.99537099999995,
+          "wall_ms": 471.71089500625385,
+          "peak_rss_kib": 46028
+        },
+        {
+          "started_ms": 1795239494885,
+          "elapsed_ms": 300,
+          "reads": 4,
+          "attempt_weight": 144,
+          "confirmed_response_weight": 45,
+          "cpu_ms": 41.00168500000001,
+          "wall_ms": 314.64491999940947,
+          "peak_rss_kib": 46284
+        },
+        {
+          "started_ms": 1795239496185,
+          "elapsed_ms": 225,
+          "reads": 3,
+          "attempt_weight": 142,
+          "confirmed_response_weight": 43,
+          "cpu_ms": 30.820064000000038,
+          "wall_ms": 296.7212389994529,
+          "peak_rss_kib": 46412
+        },
+        {
+          "started_ms": 1795239961000,
+          "elapsed_ms": 300,
+          "reads": 4,
+          "attempt_weight": 162,
+          "confirmed_response_weight": 63,
+          "cpu_ms": 35.45024900000004,
+          "wall_ms": 381.5705759989214,
+          "peak_rss_kib": 46540
+        },
+        {
+          "started_ms": 1795239962300,
+          "elapsed_ms": 225,
+          "reads": 3,
+          "attempt_weight": 142,
+          "confirmed_response_weight": 42,
+          "cpu_ms": 92.41164699999993,
+          "wall_ms": 393.43700999597786,
+          "peak_rss_kib": 46796
+        }
+      ],
+      "attempted_reads": 19,
+      "successful_reads": 19,
+      "conservative_attempt_weight": 712,
+      "confirmed_response_weight": 315,
+      "attempted_actions": 1,
+      "attempted_action_weight": 1,
+      "cpu_ms": 305.0209119999999,
+      "wall_ms": 2027.2829690002254,
+      "peak_rss_kib": 46796,
+      "venue_actions": [
+        {
+          "symbol": "XRP",
+          "operation": "ENTRY",
+          "leg": "ENTRY",
+          "request_id": "e8b0ba1a933760f6c4144a2a48148593ef608a767fcb514f15e713253e5004d2"
+        }
+      ],
+      "durable_requests": [
+        {
+          "symbol": "XRP",
+          "leg": "STOP",
+          "phase": "ABORTED_UNSENT",
+          "reason": "ACCOUNT_ACTIVITY_CHANGED_REOBSERVE_BEFORE_EXIT"
+        },
+        {
+          "symbol": "XRP",
+          "leg": "ENTRY",
+          "phase": "OBSERVED",
+          "reason": null
+        }
+      ]
+    },
+    {
+      "test": "test_budget_pressure_preserves_signal_deadline_and_no_late_or_duplicate_send",
+      "cycles": [
+        {
+          "started_ms": 1795239493508,
+          "elapsed_ms": 376,
+          "reads": 5,
+          "attempt_weight": 122,
+          "confirmed_response_weight": 122,
+          "cpu_ms": 57.03486299999994,
+          "wall_ms": 489.6043370026746,
+          "peak_rss_kib": 46796
+        },
+        {
+          "started_ms": 1795239494885,
+          "elapsed_ms": 300,
+          "reads": 4,
+          "attempt_weight": 144,
+          "confirmed_response_weight": 45,
+          "cpu_ms": 37.63085799999999,
+          "wall_ms": 315.76860299537657,
+          "peak_rss_kib": 46796
+        },
+        {
+          "started_ms": 1795239496185,
+          "elapsed_ms": 225,
+          "reads": 3,
+          "attempt_weight": 142,
+          "confirmed_response_weight": 43,
+          "cpu_ms": 32.77304599999997,
+          "wall_ms": 296.39609700097935,
+          "peak_rss_kib": 46796
+        },
+        {
+          "started_ms": 1795239497410,
+          "elapsed_ms": 225,
+          "reads": 3,
+          "attempt_weight": 142,
+          "confirmed_response_weight": 43,
+          "cpu_ms": 34.320998999999965,
+          "wall_ms": 304.31887700251536,
+          "peak_rss_kib": 46924
+        },
+        {
+          "started_ms": 1795239588635,
+          "elapsed_ms": 300,
+          "reads": 4,
+          "attempt_weight": 162,
+          "confirmed_response_weight": 63,
+          "cpu_ms": 86.43483299999998,
+          "wall_ms": 467.40245000546565,
+          "peak_rss_kib": 46924
+        },
+        {
+          "started_ms": 1795239589935,
+          "elapsed_ms": 225,
+          "reads": 3,
+          "attempt_weight": 142,
+          "confirmed_response_weight": 42,
+          "cpu_ms": 26.840975000000043,
+          "wall_ms": 292.34866100159707,
+          "peak_rss_kib": 46924
+        }
+      ],
+      "attempted_reads": 22,
+      "successful_reads": 22,
+      "conservative_attempt_weight": 854,
+      "confirmed_response_weight": 358,
+      "attempted_actions": 1,
+      "attempted_action_weight": 1,
+      "cpu_ms": 327.28809699999994,
+      "wall_ms": 2332.3370549987885,
+      "peak_rss_kib": 46924,
+      "venue_actions": [
+        {
+          "symbol": "XRP",
+          "operation": "ENTRY",
+          "leg": "ENTRY",
+          "request_id": "e8b0ba1a933760f6c4144a2a48148593ef608a767fcb514f15e713253e5004d2"
+        }
+      ],
+      "durable_requests": [
+        {
+          "symbol": "XRP",
+          "leg": "STOP",
+          "phase": "ABORTED_UNSENT",
+          "reason": "ACCOUNT_ACTIVITY_CHANGED_REOBSERVE_BEFORE_EXIT"
+        },
+        {
+          "symbol": "XRP",
+          "leg": "ENTRY",
+          "phase": "OBSERVED",
+          "reason": null
+        }
+      ]
+    },
+    {
+      "test": "test_late_feed_change_keeps_certified_unsent_transient_reason",
+      "cycles": [
+        {
+          "started_ms": 1795239493508,
+          "elapsed_ms": 376,
+          "reads": 5,
+          "attempt_weight": 122,
+          "confirmed_response_weight": 122,
+          "cpu_ms": 43.06660699999987,
+          "wall_ms": 473.02675099490443,
+          "peak_rss_kib": 46924
+        },
+        {
+          "started_ms": 1795239494885,
+          "elapsed_ms": 300,
+          "reads": 4,
+          "attempt_weight": 144,
+          "confirmed_response_weight": 45,
+          "cpu_ms": 38.68259100000016,
+          "wall_ms": 307.8423760016449,
+          "peak_rss_kib": 47052
+        }
+      ],
+      "attempted_reads": 9,
+      "successful_reads": 9,
+      "conservative_attempt_weight": 266,
+      "confirmed_response_weight": 167,
+      "attempted_actions": 1,
+      "attempted_action_weight": 1,
+      "cpu_ms": 98.21312900000012,
+      "wall_ms": 850.2481989999069,
+      "peak_rss_kib": 47052,
+      "venue_actions": [
+        {
+          "symbol": "XRP",
+          "operation": "ENTRY",
+          "leg": "ENTRY",
+          "request_id": "8c1c33163c2563b7f59ed831cf8f950307c3f8d2ba6d8475e53b29adf61d8dc0"
+        }
+      ],
+      "durable_requests": [
+        {
+          "symbol": "XRP",
+          "leg": "ENTRY",
+          "phase": "OBSERVED",
+          "reason": null
+        },
+        {
+          "symbol": "XRP",
+          "leg": "STOP",
+          "phase": "ABORTED_UNSENT",
+          "reason": "FINAL_TRUSTED_CONTEXT_UNAVAILABLE"
+        }
+      ]
+    },
+    {
+      "test": "test_missing_account_inventory_refuses_sol_without_erasing_xrp",
+      "cycles": [
+        {
+          "started_ms": 1795239493508,
+          "elapsed_ms": 376,
+          "reads": 5,
+          "attempt_weight": 122,
+          "confirmed_response_weight": 122,
+          "cpu_ms": 38.52783399999993,
+          "wall_ms": 462.2154480020981,
+          "peak_rss_kib": 47052
+        },
+        {
+          "started_ms": 1795239494885,
+          "elapsed_ms": 300,
+          "reads": 4,
+          "attempt_weight": 144,
+          "confirmed_response_weight": 45,
+          "cpu_ms": 51.01159899999996,
+          "wall_ms": 333.28539799549617,
+          "peak_rss_kib": 47308
+        },
+        {
+          "started_ms": 1795239496185,
+          "elapsed_ms": 225,
+          "reads": 3,
+          "attempt_weight": 142,
+          "confirmed_response_weight": 43,
+          "cpu_ms": 25.834338999999986,
+          "wall_ms": 284.35276500385953,
+          "peak_rss_kib": 47308
+        },
+        {
+          "started_ms": 1795239497410,
+          "elapsed_ms": 150,
+          "reads": 2,
+          "attempt_weight": 22,
+          "confirmed_response_weight": 20,
+          "cpu_ms": 19.916585999999903,
+          "wall_ms": 198.46945500466973,
+          "peak_rss_kib": 47436
+        }
+      ],
+      "attempted_reads": 14,
+      "successful_reads": 13,
+      "conservative_attempt_weight": 430,
+      "confirmed_response_weight": 230,
+      "attempted_actions": 1,
+      "attempted_action_weight": 1,
+      "cpu_ms": 168.62693100000016,
+      "wall_ms": 1389.8960759979673,
+      "peak_rss_kib": 47436,
+      "venue_actions": [
+        {
+          "symbol": "XRP",
+          "operation": "ENTRY",
+          "leg": "ENTRY",
+          "request_id": "e8b0ba1a933760f6c4144a2a48148593ef608a767fcb514f15e713253e5004d2"
+        }
+      ],
+      "durable_requests": [
+        {
+          "symbol": "XRP",
+          "leg": "STOP",
+          "phase": "ABORTED_UNSENT",
+          "reason": "ACCOUNT_ACTIVITY_CHANGED_REOBSERVE_BEFORE_EXIT"
+        },
+        {
+          "symbol": "XRP",
+          "leg": "ENTRY",
+          "phase": "OBSERVED",
+          "reason": null
+        }
+      ]
+    },
+    {
+      "test": "test_scoping_does_not_clear_uncertain_or_stale_peer_exposure",
+      "cycles": [],
+      "attempted_reads": 0,
+      "successful_reads": 0,
+      "conservative_attempt_weight": 0,
+      "confirmed_response_weight": 0,
+      "attempted_actions": 0,
+      "attempted_action_weight": 0,
+      "cpu_ms": 10.724326999999922,
+      "wall_ms": 53.146297999774106,
+      "peak_rss_kib": 47436,
+      "venue_actions": [],
+      "durable_requests": []
+    },
+    {
+      "test": "test_sol_reaches_final_transport_while_xrp_remains_unprotected",
+      "cycles": [
+        {
+          "started_ms": 1795239493508,
+          "elapsed_ms": 376,
+          "reads": 5,
+          "attempt_weight": 122,
+          "confirmed_response_weight": 122,
+          "cpu_ms": 46.339069000000066,
+          "wall_ms": 471.05766300228424,
+          "peak_rss_kib": 47436
+        },
+        {
+          "started_ms": 1795239494885,
+          "elapsed_ms": 300,
+          "reads": 4,
+          "attempt_weight": 144,
+          "confirmed_response_weight": 45,
+          "cpu_ms": 34.90604600000013,
+          "wall_ms": 300.3942600043956,
+          "peak_rss_kib": 47692
+        },
+        {
+          "started_ms": 1795239496185,
+          "elapsed_ms": 225,
+          "reads": 3,
+          "attempt_weight": 142,
+          "confirmed_response_weight": 43,
+          "cpu_ms": 27.03888700000001,
+          "wall_ms": 285.8201279959758,
+          "peak_rss_kib": 47692
+        },
+        {
+          "started_ms": 1795239497410,
+          "elapsed_ms": 225,
+          "reads": 3,
+          "attempt_weight": 142,
+          "confirmed_response_weight": 43,
+          "cpu_ms": 83.22731900000014,
+          "wall_ms": 359.50653700274415,
+          "peak_rss_kib": 47820
+        },
+        {
+          "started_ms": 1795239498635,
+          "elapsed_ms": 300,
+          "reads": 4,
+          "attempt_weight": 162,
+          "confirmed_response_weight": 63,
+          "cpu_ms": 44.772585000000035,
+          "wall_ms": 393.64985899737803,
+          "peak_rss_kib": 47820
+        },
+        {
+          "started_ms": 1795239499935,
+          "elapsed_ms": 225,
+          "reads": 3,
+          "attempt_weight": 142,
+          "confirmed_response_weight": 43,
+          "cpu_ms": 48.237843999999974,
+          "wall_ms": 328.6977609968744,
+          "peak_rss_kib": 47820
+        },
+        {
+          "started_ms": 1795239501160,
+          "elapsed_ms": 225,
+          "reads": 3,
+          "attempt_weight": 142,
+          "confirmed_response_weight": 43,
+          "cpu_ms": 35.70289500000001,
+          "wall_ms": 296.5857140006847,
+          "peak_rss_kib": 47820
+        },
+        {
+          "started_ms": 1795239502385,
+          "elapsed_ms": 225,
+          "reads": 3,
+          "attempt_weight": 142,
+          "confirmed_response_weight": 43,
+          "cpu_ms": 37.27881199999983,
+          "wall_ms": 300.0212930055568,
+          "peak_rss_kib": 47820
+        },
+        {
+          "started_ms": 1795239503610,
+          "elapsed_ms": 225,
+          "reads": 3,
+          "attempt_weight": 142,
+          "confirmed_response_weight": 43,
+          "cpu_ms": 57.051436000000066,
+          "wall_ms": 363.07664200285217,
+          "peak_rss_kib": 47820
+        }
+      ],
+      "attempted_reads": 31,
+      "successful_reads": 31,
+      "conservative_attempt_weight": 1280,
+      "confirmed_response_weight": 488,
+      "attempted_actions": 1,
+      "attempted_action_weight": 1,
+      "cpu_ms": 474.45194900000007,
+      "wall_ms": 3297.594552001101,
+      "peak_rss_kib": 47820,
+      "venue_actions": [
+        {
+          "symbol": "XRP",
+          "operation": "ENTRY",
+          "leg": "ENTRY",
+          "request_id": "e8b0ba1a933760f6c4144a2a48148593ef608a767fcb514f15e713253e5004d2"
+        }
+      ],
+      "durable_requests": [
+        {
+          "symbol": "XRP",
+          "leg": "STOP",
+          "phase": "ABORTED_UNSENT",
+          "reason": "ACCOUNT_ACTIVITY_CHANGED_REOBSERVE_BEFORE_EXIT"
+        },
+        {
+          "symbol": "SOL",
+          "leg": "ENTRY",
+          "phase": "ABORTED_UNSENT",
+          "reason": "NEW_ENTRY_SAFETY_GATE_CLOSED"
+        },
+        {
+          "symbol": "XRP",
+          "leg": "ENTRY",
+          "phase": "OBSERVED",
+          "reason": null
+        }
+      ]
+    },
+    {
+      "test": "test_unknown_xrp_send_still_fences_account_until_reconciled",
+      "cycles": [
+        {
+          "started_ms": 1795239493508,
+          "elapsed_ms": 376,
+          "reads": 5,
+          "attempt_weight": 122,
+          "confirmed_response_weight": 122,
+          "cpu_ms": 43.64300599999971,
+          "wall_ms": 496.838380000554,
+          "peak_rss_kib": 47820
+        },
+        {
+          "started_ms": 1795239494885,
+          "elapsed_ms": 300,
+          "reads": 4,
+          "attempt_weight": 144,
+          "confirmed_response_weight": 45,
+          "cpu_ms": 42.28629499999981,
+          "wall_ms": 314.506575006817,
+          "peak_rss_kib": 47820
+        }
+      ],
+      "attempted_reads": 9,
+      "successful_reads": 9,
+      "conservative_attempt_weight": 266,
+      "confirmed_response_weight": 167,
+      "attempted_actions": 1,
+      "attempted_action_weight": 1,
+      "cpu_ms": 117.38028300000013,
+      "wall_ms": 934.9834209933761,
+      "peak_rss_kib": 47820,
+      "venue_actions": [
+        {
+          "symbol": "XRP",
+          "operation": "ENTRY",
+          "leg": "ENTRY",
+          "request_id": "e8b0ba1a933760f6c4144a2a48148593ef608a767fcb514f15e713253e5004d2"
+        }
+      ],
+      "durable_requests": [
+        {
+          "symbol": "XRP",
+          "leg": "STOP",
+          "phase": "ABORTED_UNSENT",
+          "reason": "ACCOUNT_ACTIVITY_CHANGED_REOBSERVE_BEFORE_EXIT"
+        },
+        {
+          "symbol": "XRP",
+          "leg": "ENTRY",
+          "phase": "OBSERVED",
+          "reason": null
+        }
+      ]
+    }
+  ]
+}

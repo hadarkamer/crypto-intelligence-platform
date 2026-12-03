@@ -207,7 +207,9 @@ class LiveSafetyProvider:
                         return False
         return True
 
-    def _peers_protected(self, state, *, request_id=None, account=None):
+    def _peers_protected(self, state, *, request_id=None, account=None, symbol=None):
+        # Unknown submissions remain an account-wide exposure uncertainty.
+        # Only established position-health faults may be scoped to a market.
         if any(rid != request_id and external.request_pending(state, r)
                and (account is None or r.get('proposal', {}).get('account') in (None, account))
                for rid, r in state['requests'].items()):
@@ -233,6 +235,10 @@ class LiveSafetyProvider:
             lane = _lane(trade['account'], trade['symbol'])
             if not _fresh(state.get('snapshots', {}).get(lane, {}).get('at_ms'), self.clock()):
                 return False
+            # Scope missing/mismatched protection, not uncertain ownership,
+            # stale exposure or an impossible position remainder above.
+            if symbol is not None and trade['symbol'] != symbol:
+                continue
             split=doge.is_doge(trade['source'])
             desired=(doge.desired_orders(trade) if split else
                 [('STOP',trade['desired_stop'],life.text(remaining)),
@@ -308,9 +314,16 @@ class LiveSafetyProvider:
                 # peer protection for this exact state. Health still rechecks
                 # the feed and supervisor liveness before granting authority.
                 verified = self.supervisor._verified_accounts(state, receipt, request_id=request['request_id'])
-                result['feed_reconciled'] = result['entry_circuit_clear'] = account in verified
                 self.supervisor._record_observation(state, verified)
-                health = self.supervisor.health(account=account)
+                # Keep account health truthful: an unprotected XRP still needs
+                # maintenance. Independent SOL admission uses its own market
+                # proof, with the same complete account inventory/ownership,
+                # unknown-request fence, feed continuity and live supervisor.
+                entry_verified = (verified if account in verified else
+                    self.supervisor._verified_accounts(state, receipt,
+                        request_id=request['request_id'], account=account, symbol=proposal['symbol']))
+                result['feed_reconciled'] = result['entry_circuit_clear'] = account in entry_verified
+                health = self.supervisor._proof_health(entry_verified, account=account)
                 result['emergency_healthy'] = health['healthy']
                 result['supervisor_at_ms'] = health['observed_at_ms'] or 0
         except Exception:
@@ -346,11 +359,12 @@ class IndependentProtectionSupervisor:
         self._status = 'SUPERVISOR_NOT_STARTED'
         safety.supervisor = self
 
-    def _verified_accounts(self, state, receipt, *, request_id=None):
+    def _verified_accounts(self, state, receipt, *, request_id=None, account=None, symbol=None):
         if receipt is None:
             return {}
         verified = {}
-        for account in receipt['context']['inventory_accounts']:
+        accounts = receipt['context']['inventory_accounts']
+        for account in (accounts if account is None else [a for a in accounts if a == account]):
             # Expired observations cannot become health proofs, so do not
             # repeat ownership reads and protection checks for them.
             at = receipt['context'].get('account_inventory_at_ms', {}).get(
@@ -358,7 +372,7 @@ class IndependentProtectionSupervisor:
             if not _fresh(at, self.safety.clock()):
                 continue
             if (self.safety._continuous(receipt, account)
-                    and self.safety._peers_protected(state, account=account, request_id=request_id)
+                    and self.safety._peers_protected(state, account=account, request_id=request_id, symbol=symbol)
                     and self.safety._legacy_clear(state, receipt['context']['ownership_revision'], account,
                         account_ownership_revision=receipt['context'].get('legacy_account_revisions', {}).get(account))):
                 # Preserve the actual read's time, including when a later
@@ -486,9 +500,13 @@ class IndependentProtectionSupervisor:
 
     def health(self, *, account=None):
         with self._lock:
+            return self._proof_health(self._account_proofs, account=account)
+
+    def _proof_health(self, verified, *, account=None):
+        with self._lock:
             routes = self.safety.feed._routes
             accounts = set(routes.values()) if account is None else {account}
-            proofs = [self._account_proofs.get(a) for a in accounts]
+            proofs = [verified.get(a) for a in accounts]
             current = self.safety.feed.health()
             valid = all(p is not None and _fresh(p['at_ms'], self.safety.clock())
                 and any(row.get('generation') == p['token'].generation
