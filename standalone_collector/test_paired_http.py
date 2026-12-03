@@ -207,7 +207,7 @@ class ProtocolHTTP(unittest.IsolatedAsyncioTestCase):
                 enabled=await (await client.get(url,headers=self.auth)).json()
                 self.assertTrue(enabled['fixed_cycle_id_supported'])
                 self.assertTrue(enabled['requested_targets_supported'])
-                self.assertEqual(enabled['basic_profiles']['symbols'],['BTC','ETH','SOL','ZEC'])
+                self.assertEqual(enabled['basic_profiles']['symbols'],['BTC','ETH','SOL','ZEC','HYPE'])
                 self.gate.return_value={'code':'source_login_required'}
                 self.assertFalse((await (await client.get(url,headers=self.auth)).json())['fixed_cycle_id_supported'])
                 self.gate.return_value={'code':'map_in_progress','active_fixed_cycle':True}
@@ -254,6 +254,9 @@ class ProtocolHTTP(unittest.IsolatedAsyncioTestCase):
 
     async def test_zec_uses_one_lane_for_the_full_manifest_and_sparse_completion(self):
         await self.assert_dedicated_coin_uses_one_lane('ZEC')
+
+    async def test_hype_uses_one_lane_for_the_full_manifest_and_sparse_completion(self):
+        await self.assert_dedicated_coin_uses_one_lane('HYPE')
 
     async def assert_dedicated_coin_uses_one_lane(self, coin):
         import threading
