@@ -11,7 +11,7 @@ from aiohttp import web
 from numeric_inputs.scoped_dispatch import SCOPE_OPEN, evidence_available, not_stopped
 
 PAIRED_SYMBOLS = ('BTC', 'ETH')
-SYMBOLS = (*PAIRED_SYMBOLS, 'SOL')
+SYMBOLS = (*PAIRED_SYMBOLS, 'SOL', 'ZEC')
 MODELS = (1, 2, 3)
 TIMEFRAMES = ('12H', '24H', '48H', '1W')
 
