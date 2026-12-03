@@ -600,8 +600,12 @@ async def run_scoped_cycle(store, cycle_id=None, token=None, report=None):
                 await asyncio.to_thread(finish_claim,store,row,None,None,code)
                 await asyncio.to_thread(close_blocked_queue,held,nullcontext(),row['fixed_cycle_id'],code)
                 return code
-        if row.get('fixed_model_lanes') and not row.get('receipt_recovery'):
-            width, fixed_symbols = 3, (row['symbol'],) * 3
+        if not row.get('receipt_recovery'):
+            if row.get('fixed_model_lanes'):
+                width, fixed_symbols = 3, (row['symbol'],) * 3
+            elif row['symbol'] not in fixed_symbols and row.get('followup_targets') and all(
+                    key.split(':', 1)[0] == row['symbol'] for key in row['followup_targets']):
+                width, fixed_symbols = 1, (row['symbol'],)
         with tempfile.TemporaryDirectory(prefix='coinglass-cycle-') as tmp:
             await QueueDrain(store,held,row,Path(tmp),width,fixed_symbols,report=report).run()
         return 'completed'

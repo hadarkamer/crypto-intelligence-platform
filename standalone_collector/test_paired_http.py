@@ -207,7 +207,7 @@ class ProtocolHTTP(unittest.IsolatedAsyncioTestCase):
                 enabled=await (await client.get(url,headers=self.auth)).json()
                 self.assertTrue(enabled['fixed_cycle_id_supported'])
                 self.assertTrue(enabled['requested_targets_supported'])
-                self.assertEqual(enabled['basic_profiles']['symbols'],['BTC','ETH'])
+                self.assertEqual(enabled['basic_profiles']['symbols'],['BTC','ETH','SOL'])
                 self.gate.return_value={'code':'source_login_required'}
                 self.assertFalse((await (await client.get(url,headers=self.auth)).json())['fixed_cycle_id_supported'])
                 self.gate.return_value={'code':'map_in_progress','active_fixed_cycle':True}
@@ -248,6 +248,58 @@ class ProtocolHTTP(unittest.IsolatedAsyncioTestCase):
         single = dict(self.fixed('ETH', '24H'), requested_targets=['ETH:1:24H'])
         job = await self.post(single)
         self.assertEqual((await self.post(single))['job_id'], job['job_id'])
+
+    async def test_sol_uses_one_lane_for_the_full_manifest_and_sparse_completion(self):
+        import threading
+        from types import SimpleNamespace
+        from importlib import import_module
+        from numeric_inputs import scoped_dispatch
+        order = [(model, tf) for model in (1,2,3) for tf in scoped_http.TIMEFRAMES]
+        manifest = [f'SOL:{model}:{tf}' for model, tf in order]
+        root = self.cycle
+        async def submit(model, body, status=202):
+            r = await self.client.post(f'/api/collection/model{model}/jobs', json=body, headers=self.auth)
+            result = await r.json()
+            self.assertEqual(r.status, status, result)
+            return result
+        self.assertEqual((await submit(1,self.fixed('SOL','12H'),400))['error']['code'],'invalid_fixed_cycle')
+        await submit(1,dict(self.fixed('SOL','12H'),requested_targets=manifest,parallel_models=True),400)
+        for model, tf in order:
+            await submit(model,dict(self.fixed('SOL',tf),requested_targets=manifest))
+        paths = [str(HERE/'numeric_integration'),str(HERE/'numeric_inputs'),*sys.path]
+        with patch.object(sys,'path',paths):
+            worker = import_module('modern_map_cycle')
+            import scoped_entry
+        source_reads = []
+        fail_once = {('SOL',2,'24H')}
+        async def local_source(drain, index, row):
+            target = row['symbol'],row['heatmap_model'],row['timeframe']
+            source_reads.append((drain.width,index,*target))
+            if target in fail_once:
+                fail_once.remove(target)
+                raise worker.StageFailure('source_not_readable')
+            return {'fixture':'verified-local'},b'fixture'
+        settings = {'COINGLASS_VERIFIED_SYMBOLS':'BTC,ETH,SOL','COINGLASS_CYCLE_FIXED_SYMBOLS':'BTC,ETH','COINGLASS_CYCLE_TABS':'2'}
+
+        async def drain(cycle):
+            owner = scoped_dispatch.reserve(self.store)
+            self.assertEqual(owner[1],cycle)
+            with patch.object(sys,'path',paths),patch.dict(os.environ,settings), \
+                 patch.object(worker.ManagedSession,'from_environment',return_value=SimpleNamespace(connection_guard=threading.RLock())), \
+                 patch.object(scoped_entry,'canonical_status',return_value={'code':'ready'}), \
+                 patch.object(worker.QueueDrain,'process',local_source):
+                self.assertEqual(await asyncio.wait_for(worker.run_scoped_cycle(self.store,cycle,owner[2]),8),'completed')
+            scoped_dispatch.settle(self.store,owner,{'reason':'completed','returncode':0})
+
+        await drain(root)
+        self.assertEqual(source_reads,[(1,0,'SOL',model,tf) for model, tf in order])
+        failed = [job for job in scoped_http.cycle_history(self.store,root) if job['status']=='failed']
+        self.assertEqual([(job['model'],job['timeframe']) for job in failed],[(2,'24H')])
+        self.cycle = str(uuid4())
+        await submit(2,dict(self.fixed('SOL','24H'),followup_of=root,followup_targets=['SOL:2:24H']))
+        await drain(self.cycle)
+        self.assertEqual(source_reads[12:],[(1,0,'SOL',2,'24H')])
+        self.assertEqual(scoped_http.cycle_history(self.store,self.cycle)[0]['status'],'ready')
 
     async def test_followup_of_ordinary_batch_is_limited_to_original_declared_maps(self):
         root = self.cycle

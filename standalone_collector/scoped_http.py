@@ -1,4 +1,4 @@
-"""Authenticated two-symbol collection on the existing job table and model routes."""
+"""Authenticated worksheet collection on the existing job table and model routes."""
 import asyncio
 import hmac
 import os
@@ -10,7 +10,8 @@ from aiohttp import web
 
 from numeric_inputs.scoped_dispatch import SCOPE_OPEN, evidence_available, not_stopped
 
-SYMBOLS = ('BTC', 'ETH')
+PAIRED_SYMBOLS = ('BTC', 'ETH')
+SYMBOLS = (*PAIRED_SYMBOLS, 'SOL')
 MODELS = (1, 2, 3)
 TIMEFRAMES = ('12H', '24H', '48H', '1W')
 
@@ -116,8 +117,13 @@ def validated_identity(store, body):
                 or len(set(targets)) != len(targets) or f'{symbol}:{store.heatmap_model}:{tf}' not in targets):
             raise BridgeError('invalid_fixed_cycle','Invalid target manifest')
         targets = [key for key in universe if key in targets]
+        coins = {key.split(':', 1)[0] for key in targets}
+        if len(coins) > 1 and coins != set(PAIRED_SYMBOLS):
+            raise BridgeError('invalid_fixed_cycle','Unsupported combined worksheet scope')
+    elif symbol not in PAIRED_SYMBOLS:
+        raise BridgeError('invalid_fixed_cycle','This symbol requires an explicit worksheet scope')
     model_lanes = 'parallel_models' in body
-    if model_lanes and (body['parallel_models'] is not True or
+    if model_lanes and (symbol not in PAIRED_SYMBOLS or body['parallel_models'] is not True or
                         set(targets) != {f'{symbol}:{model}:{interval}' for model in MODELS for interval in TIMEFRAMES}):
         raise BridgeError('invalid_fixed_cycle','Parallel models require all twelve maps for one coin')
     return cycle,rid,symbol,tf,parent,targets,model_lanes

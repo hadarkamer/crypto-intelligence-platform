@@ -36,13 +36,15 @@ def available():
 
 
 def child_env(*, sign_vision=False):
+    from scoped_http import PAIRED_SYMBOLS, SYMBOLS
+
     env = {key:os.environ[key] for key in ENV if key in os.environ}
     # Only the DB-owning run process signs the callback. browser_child() constructs
     # its own allowlisted environment before starting Playwright and Firefox.
     if sign_vision and 'COINGLASS_COLLECTOR_TOKEN' in os.environ:
         env['COINGLASS_COLLECTOR_TOKEN'] = os.environ['COINGLASS_COLLECTOR_TOKEN']
     env.update(COINGLASS_MODERN_UI_ENABLED='true',COINGLASS_SESSION_STORE_ENABLED='true',
-               COINGLASS_VERIFIED_SYMBOLS='BTC,ETH',COINGLASS_CYCLE_FIXED_SYMBOLS='BTC,ETH',
+               COINGLASS_VERIFIED_SYMBOLS=','.join(SYMBOLS),COINGLASS_CYCLE_FIXED_SYMBOLS=','.join(PAIRED_SYMBOLS),
                COINGLASS_CYCLE_TABS='2',PYTHONNOUSERSITE='1',PYTHONDONTWRITEBYTECODE='1')
     return env
 
