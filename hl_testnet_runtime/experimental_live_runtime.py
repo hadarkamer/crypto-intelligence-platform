@@ -89,7 +89,7 @@ def _entry_decision(state, cid, context, now, reason, *, scope=None, retry_after
     if scope is None:
         scope = ('account' if account in context.get('account_entry_blocked', {})
             else 'market' if _lane(account, source['symbol']) in context.get('blocked_lanes', {})
-            else 'occurrence')
+            else context.get('entry_scopes', {}).get(cid, 'occurrence'))
     state.setdefault('entry_blocked', {})[cid] = reason
     decision = dict(stage=stage, scope=scope,
         account_role=role, symbol=source['symbol'], occurrence_id=cid, reason=reason,

@@ -1024,6 +1024,7 @@ class LiveEvidenceProvider:
                 if maintenance is not None:
                     for cid in candidates:
                         result['entry_blocked'][cid]='ENTRY_DEFERRED_FOR_OWNED_PROTECTION_AND_RECONCILIATION'
+                        result.setdefault('entry_scopes',{})[cid]='cycle'
                     candidates.clear()
                     break
         # Local admission results share a collection clock; remote facts retain
@@ -1051,10 +1052,12 @@ class LiveEvidenceProvider:
                 candidate=False
             if candidate and (lane in unresolved or lane in source_io_blocked):
                 result['entry_blocked'][cid]='ENTRY_DEFERRED_FOR_OWNED_PROTECTION_AND_RECONCILIATION'
+                result.setdefault('entry_scopes',{})[cid]='market'
                 candidate=False
             candidate=candidate and cid in candidates
             if candidate and entry_selected:
                 result['entry_blocked'][cid]='ENTRY_DEFERRED_TO_NEXT_CYCLE'
+                result.setdefault('entry_scopes',{})[cid]='cycle'
                 candidate=False
             # Keep formula stop updates and pending-order cancellation alive
             # during an entry halt. Entry ranges/allowance have no maintenance
@@ -1314,7 +1317,14 @@ class LiveEvidenceProvider:
             supervisor_at_ms=ctx['inventory_at_ms'],not_before_ms=state['not_before_ms'])
         if self.safety is not None:
             exit_check=getattr(self.safety,'verify_exit_observation',None)
-            if not entry and callable(exit_check):exit_check(state=state,request=request)
+            if not entry and callable(exit_check):
+                from .experimental_live_safety import SafetyError
+                try:exit_check(state=state,request=request)
+                except SafetyError as exc:
+                    if str(exc) != 'ACCOUNT_ACTIVITY_CHANGED_REOBSERVE_BEFORE_EXIT':raise
+                    # Preserve the same certified-unsent transient reason if
+                    # the event arrives after the earlier feed check above.
+                    raise ProviderError(str(exc)) from None
             method=getattr(type(self.safety),'verify_checkpoint',None)
             if not callable(method): raise ProviderError('VERIFIED_SAFETY_CAPABILITY_REQUIRED')
             safety=self.safety.verify_checkpoint(state=state,request=request,
