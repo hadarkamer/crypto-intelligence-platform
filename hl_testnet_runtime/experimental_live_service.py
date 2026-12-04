@@ -55,7 +55,7 @@ def _cycle_error(exc):
     return code if code in _CYCLE_CODES else 'CONNECTION_CYCLE_RECONCILIATION_REQUIRED'
 
 
-def _persist_cycle_failure(store, *, started_ms, at_ms, reason):
+def _persist_cycle_failure(store, *, started_ms, at_ms, reason, entries_enabled=False):
     """Save a failed cycle after its action transaction has rolled back.
 
     This transition has no execution capability. It reloads under the existing
@@ -81,7 +81,8 @@ def _persist_cycle_failure(store, *, started_ms, at_ms, reason):
             role = 'long_account' if msg['side'] == 'LONG' else 'short_account'
             decision = dict(stage='CONNECTION_CYCLE', scope='cycle', account_role=role,
                 symbol=msg['symbol'], occurrence_id=cid, reason=reason, at_ms=at_ms,
-                started_at_ms=started_ms, retry_after_ms=None, deadline=deadline)
+                started_at_ms=started_ms, retry_after_ms=None, deadline=deadline,
+                entries_enabled=entries_enabled)
             previous = state.setdefault('entry_decisions', {}).get(cid)
             if previous is None or any(previous.get(k) != decision[k] for k in ('stage', 'reason')):
                 state['events'].append(dict(kind='ENTRY_DEFERRED', **decision))
@@ -205,6 +206,7 @@ class ConnectionService:
             raise BoundaryError('EXPERIMENTAL_CONNECTION_CYCLE_ALREADY_RUNNING')
         self._next_entry_retry_ms = None
         started_ms = self.runtime.venue.now()
+        entries_enabled = False
         try:
             # Idle ticks reuse the committed observation until its next scan.
             # Feed changes revoke reuse immediately.
@@ -216,8 +218,8 @@ class ConnectionService:
                 startup_allowed = self.startup_entries_allowed
                 if self.startup_entry_gate is not None:
                     startup_allowed = self.startup_entry_gate() is True
-                result = self.runtime.run_once(entries_enabled=startup_allowed and
-                    releases.entry_enabled(release, self.runtime.venue.now()))
+                entries_enabled = startup_allowed and releases.entry_enabled(release, self.runtime.venue.now())
+                result = self.runtime.run_once(entries_enabled=entries_enabled)
             self.cycles += 1
             self.last_status = result['status']
             self.last_cycle_error_code = None
@@ -246,7 +248,8 @@ class ConnectionService:
             # A diagnostic commit cannot grant send authority or retry a wire.
             try:
                 _persist_cycle_failure(self.runtime.store, started_ms=started_ms,
-                    at_ms=self.last_cycle_at_ms, reason=self.last_cycle_error_code)
+                    at_ms=self.last_cycle_at_ms, reason=self.last_cycle_error_code,
+                    entries_enabled=entries_enabled)
                 self.last_cycle_diagnostic_error_code = None
             except Exception as diagnostic_error:
                 # Do not retry an uncertain diagnostic COMMIT or hide the

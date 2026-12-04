@@ -14,7 +14,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock,patch
 from wsgiref.simple_server import make_server,WSGIRequestHandler
+import approved_alert_contract as contract
+from approved_alert_fixtures import selected_formula_alert
 from . import test_experimental_live_runtime as support, position_recovery_http as api
+from .experimental_live_service import _persist_cycle_failure
 from .test_position_recovery import RecoveryContract
 
 _connect=socket.create_connection
@@ -88,3 +91,33 @@ class PostgresBridgeTests(unittest.TestCase):
         before=len(self.store.load()['requests']);self.venue.t+=1001;self.cycle(False)
         self.assertEqual(self.row()['phase'],'MANUAL');self.assertEqual(len(self.store.load()['requests']),before)
         self.assertTrue(self.store.load()['trades'][self.cid]['manual_management'])
+
+    def test_approved_signal_that_expires_during_reload_has_one_text_notice(self):
+        self.store.initialize_history()
+        approved = self.venue.now()
+        msg = selected_formula_alert('sol_sff1361', reference_ms=approved//60000*60000, approved_ms=approved)
+        self.worker.receive([msg])
+        cid = msg['occurrence_id']
+        _persist_cycle_failure(self.store, started_ms=approved+1, at_ms=approved+1001,
+            reason='CONCURRENT_OBSERVATION_RELOAD_REQUIRED', entries_enabled=True)
+        deadline = contract.moment_ms(msg['expires_at'])
+        self.venue.t = deadline
+        sent_before = len(self.venue.requests)
+        self.assertEqual(self.store.compact_history(now_ms=deadline, force=True)['archived'], 1)
+        archived = self.store.archive_record(cid)
+        self.assertEqual(archived['source']['entry_result']['outcome'], 'NEVER_SUBMITTED')
+        self.assertEqual(archived['requests'], {})
+        self.restart()
+        for _ in range(3):
+            asyncio.run(self.t.deliver_once(self.bot, env=self.env))
+        self.assertEqual(self.bot.send_message.await_count, 2)  # XRP and the SOL expiry.
+        args = self.bot.send_message.call_args.kwargs
+        self.assertEqual(args['chat_id'], '7')
+        self.assertIn('אות מסחר פג', args['text'])
+        self.assertIn('CONCURRENT_OBSERVATION_RELOAD_REQUIRED', args['text'])
+        self.assertIsNone(args['reply_markup'])
+        self.assertEqual(self.worker.receive([msg])['receipts'][0]['status'], 'DUPLICATE')
+        self.assertEqual(len(self.venue.requests), sent_before)
+        self.assertEqual(self.row()['phase'], 'WAITING')
+        self.assertEqual([n['delivery'] for r in self.store.load()['position_recovery_entry_notices'].values()
+                          for n in r['notices']], ['SENT'])

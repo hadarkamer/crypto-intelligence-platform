@@ -128,14 +128,28 @@ def refused_source(state, cid, decision):
     source=state['sources'][cid]['source'];role=decision['account_role'];account=state['routes'][role]
     if not any(t['account']==account and t['symbol']==source['symbol'] and t['phase'] not in FINAL
                for t in state['trades'].values()): return
-    notices=state.setdefault('position_recovery_entry_notices',{})
-    if cid in notices: return
-    identity=life.digest(['RECOVERY_ENTRY_REFUSAL',cid])[:24]
     result=dict(phase='ENTRY_REFUSED',reason=decision['reason'],round=1,retryable=False,
         facts=dict(observed_at_ms=decision['at_ms']))
-    notices[cid]=dict(cid=cid,event_id=identity,symbol=source['symbol'],role=role,phase='ENTRY_REFUSED',
+    _entry_notice(state, cid, cid, 'RECOVERY_ENTRY_REFUSAL', result, source['symbol'], role, decision['at_ms'])
+
+
+def expired_entry_notice(state, cid, source, result):
+    """Queue a text-only receipt for a proven technical expiration."""
+    notice = dict(phase='ENTRY_TECHNICAL_EXPIRY', reason=result['preceding_reason'], round=1,
+        retryable=False, deadline=result['deadline'], facts=dict(observed_at_ms=result['at_ms']))
+    role = 'long_account' if source['side'] == 'LONG' else 'short_account'
+    identity = life.digest(['ENTRY_TECHNICAL_EXPIRY', cid])[:24]
+    _entry_notice(state, identity, cid, 'ENTRY_TECHNICAL_EXPIRY', notice, source['symbol'], role, result['at_ms'])
+
+
+def _entry_notice(state, key, cid, kind, result, symbol, role, now):
+    notices = state.setdefault('position_recovery_entry_notices', {})
+    if key in notices:
+        return
+    identity = life.digest([kind, cid])[:24]
+    notices[key] = dict(cid=cid, event_id=identity, symbol=symbol, role=role, phase=result['phase'],
         notices=[dict(id=identity,revision=1,result=result,delivery='PENDING',attempts=0,
-                      message_id=None,retry_at_ms=decision['at_ms'])])
+                      message_id=None,retry_at_ms=now)])
 
 
 def inherited_incidents(state, now):

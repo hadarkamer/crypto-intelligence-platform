@@ -24,6 +24,11 @@ MAX_RECORD_BYTES = 16*1024*1024
 FINAL = frozenset(('CLOSED', 'CANCELED_WITHOUT_FILL', 'MANUALLY_CLOSED'))
 TERMINAL = frozenset(('FILLED', 'CANCELED', 'REJECTED'))
 EXTRAS = ('formula_states', 'source_condition_errors', 'entry_blocked', 'entry_decisions')
+RELOAD_FAILURES = frozenset(('CONCURRENT_OBSERVATION_RELOAD_REQUIRED',
+    'CONCURRENT_PROPOSAL_RELOAD_REQUIRED', 'ACCOUNT_OBSERVATION_OR_JOURNAL_CHANGED_RETRY',
+    'PUBLIC_READ_UNAVAILABLE', 'OBSERVATION_TOO_SLOW'))
+UNSENT_REFRESH_FAILURES = frozenset(('FINAL_EVIDENCE_EXPIRED', 'ENTRY_ACCOUNT_SAMPLE_EXPIRED',
+    'FRESH_COLLECTOR_CHECKPOINT_REQUIRED_BEFORE_DISPATCH', 'DISPATCH_CONTEXT_CHANGED_RECONCILE_FIRST'))
 
 
 def maintenance_readiness(store, failure):
@@ -164,6 +169,42 @@ def _finish_unsubmitted_source(state, cid, now):
         preceding_stage=prior.get('stage'), decision_evidence_available=preceding is not None)
     source['entry_result'] = result
     state['events'].append(dict(kind='ENTRY_FINISHED', occurrence_id=cid, **deepcopy(result)))
+    if (reason == 'ENTRY_WINDOW_EXPIRED' and contract.is_approved(msg)
+            and contract.new_entry_allowed(msg) and source['entry_permission'] == 'WAITING'
+            and source['cancellation'] is None and msg['kind'] == 'ALERT'
+            and _technical_expiry(state, cid, source, prior, requests)):
+        from .position_recovery import expired_entry_notice
+        expired_entry_notice(state, cid, msg, result)
+
+
+def _technical_expiry(state, cid, source, prior, requests):
+    """Use occurrence evidence, never infer a missed signal from a cycle log."""
+    reason = prior.get('reason')
+    received = contract.moment_ms(source['created_at'])
+    deadline = contract.moment_ms(source['source']['expires_at'])
+    if reason in UNSENT_REFRESH_FAILURES:
+        return any(r.get('unsent_reason') == reason and received <= r['attempt_at_ms'] < deadline
+                   for r in requests)
+    started = prior.get('started_at_ms', prior.get('at_ms'))
+    if type(started) is not int or not received <= started < deadline:
+        return False
+    if reason not in RELOAD_FAILURES:
+        return False
+    if prior.get('stage') == 'CONNECTION_CYCLE' and prior.get('entries_enabled') is not True:
+        return False
+    if prior.get('stage') not in ('CONNECTION_CYCLE', 'ENTRY_ADMISSION'):
+        return False
+    # A failed observation must not erase a specific earlier refusal. An
+    # actual subsequent admission can supersede the refusal.
+    for event in reversed(state['events']):
+        if event.get('occurrence_id') != cid:
+            continue
+        if event.get('kind') == 'ENTRY_ADMISSION_PASSED':
+            break
+        if (event.get('kind') == 'ENTRY_DEFERRED' and event.get('stage') == 'ENTRY_ADMISSION'
+                and event.get('reason') not in RELOAD_FAILURES | UNSENT_REFRESH_FAILURES):
+            return False
+    return True
 
 
 def _bundle(state, cid, now):
