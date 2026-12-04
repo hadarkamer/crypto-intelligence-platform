@@ -4,13 +4,14 @@ Run unchanged on the production base with XRP_SOL_EXPECT_BASELINE=1, then on
 the candidate without that flag. XRP stays open/unprotected in both runs.
 """
 from copy import deepcopy
+from decimal import Decimal
 import json
 import os
 import time
 import unittest
 from unittest.mock import patch
 
-from . import fill_wakeups as wake, position_recovery as recovery
+from . import fill_wakeups as wake, formula_accounting, position_recovery as recovery
 from .experimental_execution_runtime import _lane
 import resource
 from approved_alert_fixtures import formula_alert
@@ -72,45 +73,59 @@ class XrpSolDispatchIsolationTests(unittest.TestCase):
         self.addCleanup(self.supervisor._pass_lock.release)
 
     def open_xrp(self, *, pause=True):
+        self.xrp = self.open_unprotected_position('xrp_liquidity_inverse', pause=pause)
+
+    def open_unprotected_position(self, family, *, pause=True):
         self.real_safety()
-        self.fx.oracle.mark[_lane(self.account,'SOL')]='65.469'
-        msg = self.signal('xrp_liquidity_inverse',cycle='xrp-origin')
-        self.xrp = msg['occurrence_id']
+        # The public market snapshot can be reused when the second signal arrives.
+        self.fx.oracle.mark.update({_lane(self.account, 'SOL'): '65.469',
+                                    _lane(self.account, 'XRP'): '100'})
+        msg = self.signal(family, cycle='unprotected-position')
+        cid, symbol = msg['occurrence_id'], msg['symbol']
         self.fx.seed(msg)
         self.assertEqual(self.tick().get('operation'),'ENTRY')
         oid = self.fx.oracle.oid('ENTRY')
-        self.fx.oracle.fill(oid,self.fx.oracle.orders[oid]['view']['wire_order']['s'],self.fx.oracle.orders[oid]['view']['wire_order']['p'])
+        order = self.fx.oracle.orders[oid]['view']['wire_order']
+        self.fx.oracle.fill(oid, order['s'], order['p'])
         verify = self.fx.port.context_loader
         def activity(request):
             generation = self.feed.health()['short_account']['generation']
             self.feed._receive(self.account,generation,json.dumps(dict(channel='orderUpdates',
-                data=[dict(order=dict(coin='XRP',oid=1),status='filled',statusTimestamp=self.fx.oracle.now())])))
+                data=[dict(order=dict(coin=symbol,oid=int(oid)),status='filled',statusTimestamp=self.fx.oracle.now())])))
             return verify(request)
         with patch.object(self.fx.port,'context_loader',side_effect=activity):
             result = self.tick(1000)
-        self.assertTrue(any(r['proposal']['operation']=='CREATE_EXIT' for r in self.fx.store.load()['requests'].values()),
-            (result, self.fx.store.load()['blocked_lanes'], self.fx.store.load()['trades'][self.xrp]))
-        request = next(r for r in self.fx.store.load()['requests'].values()
-                       if r['proposal']['operation']=='CREATE_EXIT')
+        state = self.fx.store.load()
+        exits = [r for r in state['requests'].values() if r['proposal']['operation'] == 'CREATE_EXIT']
+        self.assertEqual(len(exits), 1, (result, state['blocked_lanes'], state['trades'][cid]))
+        request = exits[0]
         self.assertEqual(request['phase'],'ABORTED_UNSENT')
         self.assertTrue(request['certified_unsent'])
         self.assertEqual(request['unsent_reason'],'ACCOUNT_ACTIVITY_CHANGED_REOBSERVE_BEFORE_EXIT')
-        if not pause: return
+        if not pause:
+            return cid
         # A durable operator-review incident is fixture state, not a mocked
-        # safety return. The actual venue keeps the filled XRP entry throughout.
+        # safety return. The simulated exchange keeps the filled position open.
         def wait(state):
-            row = state['position_recovery'][self.xrp]
+            row = state['position_recovery'][cid]
             row['retryable'] = False
             recovery._finish(state,row,'WAITING',self.fx.oracle.now(),'ACTION_REQUIRES_REVIEW')
         self.fx.store.mutate(wait)
         self.tick(1000)
-        self.assert_xrp_waiting()
+        self.assert_unprotected_waiting(cid, symbol)
+        return cid
 
     def assert_xrp_waiting(self):
+        self.assert_unprotected_waiting(self.xrp, 'XRP')
+
+    def assert_unprotected_waiting(self, cid, symbol):
         state = self.fx.store.load()
-        self.assertEqual(state['trades'][self.xrp]['phase'],'OPEN')
-        self.assertEqual(state['position_recovery'][self.xrp]['phase'],'WAITING')
-        self.assertFalse(any(o['symbol']=='XRP' and o['leg']!='ENTRY'
+        self.assertEqual(state['trades'][cid]['phase'], 'OPEN')
+        self.assertEqual(state['trades'][cid]['account'], self.account)
+        position = state['snapshots'][_lane(self.account, symbol)]['position_quantity']
+        self.assertNotEqual(Decimal(position), 0)
+        self.assertEqual(state['position_recovery'][cid]['phase'], 'WAITING')
+        self.assertFalse(any(o['symbol']==symbol and o['leg']!='ENTRY'
                              for o in self.fx.oracle.orders.values()))
 
     def test_sol_reaches_final_transport_while_xrp_remains_unprotected(self):
@@ -149,6 +164,51 @@ class XrpSolDispatchIsolationTests(unittest.TestCase):
             self.assertFalse(self.safety._peers_protected(state,account=self.account))
             self.assertFalse(self.supervisor.health(account=self.account)['healthy'])
         self.assert_xrp_waiting()
+
+    def test_xrp_reaches_final_transport_while_sol_remains_unprotected(self):
+        sol = self.open_unprotected_position('sol_sff1361')
+        msg = self.signal('xrp_liquidity_inverse', cycle='independent-xrp')
+        self.fx.seed(msg)
+
+        result = self.tick(1000)
+
+        state = self.fx.store.load()
+        sent = [r['proposal'] for r in self.fx.oracle.requests if r['proposal']['symbol'] == 'XRP']
+        if os.environ.get('XRP_SOL_EXPECT_BASELINE') == '1':
+            request = next(r for r in state['requests'].values() if r['proposal']['card_id'] == msg['occurrence_id'])
+            self.assertEqual(request['phase'], 'ABORTED_UNSENT')
+            self.assertEqual(request['unsent_reason'], 'NEW_ENTRY_SAFETY_GATE_CLOSED')
+            self.assertEqual(sent, [])
+        else:
+            self.assertEqual(result.get('operation'), 'ENTRY', result)
+            self.assertEqual([(p['card_id'], p['account'], p['leg']) for p in sent],
+                             [(msg['occurrence_id'], self.account, 'ENTRY')])
+            self.assertEqual(len(self.fx.http), 2)
+            self.assertEqual(self.fx.http[-1]['action'], sent[0]['action'])
+            trade = state['trades'][msg['occurrence_id']]
+            entry, stop = (Decimal(trade['prices'][key]) for key in ('entry', 'stop'))
+            risk = Decimal(trade['quantity']) * abs(stop - entry)
+            self.assertGreater(risk, 0)
+            self.assertLessEqual(risk, Decimal(trade['entry_risk']['planned_usd']))
+        self.assert_unprotected_waiting(sol, 'SOL')
+
+    def test_xrp_with_exhausted_risk_budget_stays_unsent_while_sol_is_unprotected(self):
+        sol = self.open_unprotected_position('sol_sff1361')
+        msg = self.signal('xrp_liquidity_inverse', cycle='exhausted-xrp')
+
+        def exhaust_xrp_budget(state):
+            state['formula_accounting']['portfolios'][msg['rule_id']] = dict(
+                balance_usd='0', realized_net_usd=f'-{formula_accounting.INITIAL_USD}', revision=1)
+
+        self.fx.store.mutate(exhaust_xrp_budget)
+        self.fx.seed(msg)
+        self.tick(1000)
+
+        state = self.fx.store.load()
+        self.assertEqual(state['entry_decisions'][msg['occurrence_id']]['reason'], 'FORMULA_CAPITAL_EXHAUSTED')
+        self.assertFalse(any(r['proposal']['symbol'] == 'XRP' for r in state['requests'].values()))
+        self.assertEqual(len(self.fx.http), 1)
+        self.assert_unprotected_waiting(sol, 'SOL')
 
     def test_unknown_xrp_send_still_fences_account_until_reconciled(self):
         self.open_xrp(pause=False)
