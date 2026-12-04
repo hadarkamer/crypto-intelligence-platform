@@ -166,6 +166,26 @@ class TerminalDecisionTests(unittest.TestCase):
     receive = history_fixture.HistoryCases.receive
     compact = history_fixture.HistoryCases.compact
 
+    def test_technical_expiry_excludes_risk_refusals_and_disabled_entries(self):
+        for index, (earlier_risk, enabled, match) in enumerate((
+                (False, True, True), (True, True, False), (False, False, False))):
+            with self.subTest(earlier_risk=earlier_risk, enabled=enabled):
+                start = BASE + 120000 * index
+                msg = selected_formula_alert('sol_sff1361', reference_ms=start, approved_ms=start+1000,
+                    cycle=f'technical-expiry-{index}')
+                self.receive(msg, now=start+2000)
+                cid = msg['occurrence_id']
+                if earlier_risk:
+                    self.store.mutate(lambda s: s['events'].append(dict(kind='ENTRY_DEFERRED',
+                        stage='ENTRY_ADMISSION', reason='TESTNET_MARK_OUTSIDE_ORIGINAL_EXITS',
+                        at_ms=start+3000, occurrence_id=cid)))
+                service._persist_cycle_failure(self.store, started_ms=start+5000, at_ms=start+6000,
+                    reason='CONCURRENT_OBSERVATION_RELOAD_REQUIRED', entries_enabled=enabled)
+                state = self.store.load()
+                history._finish_unsubmitted_source(state, cid, start+100000)
+                notices = state.get('position_recovery_entry_notices', {})
+                self.assertEqual(any(row['cid'] == cid for row in notices.values()), match)
+
     def test_unknown_previous_reason_is_explicit_and_duplicate_cannot_revive(self):
         msg = self.seed()[0]; cid = msg['occurrence_id']
         self.compact(); record = self.reopen().archive_record(cid)
