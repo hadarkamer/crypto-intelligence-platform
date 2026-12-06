@@ -111,7 +111,10 @@ def application(environ, start_response, *, store, clock, env, wake):
         if command.get('op') == 'choose' and (command.get('actor') != command.get('chat')
                 or str(command.get('actor')) not in users):
             raise ValueError('RECOVERY_PRIVATE_AUTHORIZED_USER_REQUIRED')
-        value = store.mutate(lambda state: operate(state, command, users=users, chat=chat, now=now))
+        # An EMPTY claim can still change an expired delivery to UNKNOWN.
+        options = {'skip_unchanged': True} if command.get('op') == 'claim' else {}
+        value = store.mutate(
+            lambda state: operate(state, command, users=users, chat=chat, now=now), **options)
         if command.get('op') == 'choose' and value['status'] == 'RECORDED': wake.set()
         status = '200 OK'
     except (ValueError, KeyError, TypeError):
