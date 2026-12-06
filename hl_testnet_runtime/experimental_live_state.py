@@ -108,8 +108,8 @@ class TestnetExecutionState(HistoryMixin):
                 raise StateError('EXPLICIT_TESTNET_INITIALIZATION_REQUIRED')
             return checked(*row)
 
-    def mutate(self, transition):
-        return self._mutate(transition)
+    def mutate(self, transition, *, skip_unchanged=False):
+        return self._mutate(transition, skip_unchanged=skip_unchanged)
 
     def commit_attempt(self, transition, *, role, now_ms):
         """Allocate from the same per-agent nonce table as existing dispatch."""
@@ -118,7 +118,7 @@ class TestnetExecutionState(HistoryMixin):
         life.moment(now_ms)
         return self._mutate(transition, nonce_role=role, nonce_floor_ms=now_ms)
 
-    def _mutate(self, transition, *, nonce_role=None, nonce_floor_ms=None):
+    def _mutate(self, transition, *, nonce_role=None, nonce_floor_ms=None, skip_unchanged=False):
         with self.journal._transaction() as conn:
             conn.execute('SELECT pg_advisory_xact_lock(%s)', (LOCK,))
             self._ready(conn)
@@ -139,6 +139,8 @@ class TestnetExecutionState(HistoryMixin):
                 result = transition(value, nonce)
             if any(value.get(k) != v for k, v in immutable.items()):
                 raise StateError('TESTNET_STATE_IDENTITY_CHANGED')
+            if skip_unchanged and life.digest(value) == row[1]:
+                return deepcopy(result)
             value['revision'] += 1
             checksum = life.digest(value)
             checked(value, checksum)
