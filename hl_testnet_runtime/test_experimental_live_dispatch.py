@@ -178,6 +178,47 @@ class LiveDispatchTests(unittest.TestCase):
         with self.assertRaisesRegex(live.DefinitelyNotSubmitted, 'SOURCE_ENTRY_PERMISSION'): self.send()
         self.assertEqual(self.http, [])
 
+    def test_yoav_refuses_hadar_candidate_formulas_before_signing(self):
+        from approved_alert_fixtures import formula_alert, maxpain_alert, selected_formula_alert
+        approved = boundary.contract
+        doge = maxpain_alert()
+        expiry = approved.moment_ms(doge['approved_at']) - 60000 + 86400000
+        doge.update(rule_id=approved.DOGE_PARTIAL_RULE, symbol='DOGE', entry='99',
+            stop='98', take_profit='101.6', original_target='102',
+            policy=dict(name='DOGE_PARTIAL_TAKE_75_H24_V1', entry_kind='LIMIT_AFTER_ALERT',
+                source_price='HYPERLIQUID_DOGE_PERPETUAL_TRADE_1M', partial_fraction='0.75',
+                hold_until=approved.iso_ms(expiry), stop_policy='KEEP_ORIGINAL',
+                partial_take_price='100.95'))
+        doge['proof'].update(source_config_sha256=approved.DOGE_SOURCE_CONFIG_SHA256,
+                             episode_key='102')
+        doge_short = deepcopy(doge)
+        doge_short.update(side='SHORT', entry='101', stop='102', take_profit='98.4', original_target='98')
+        doge_short['proof']['episode_key'] = '98'
+        doge_short['policy']['partial_take_price'] = '99.05'
+        for source in (doge, doge_short):
+            source['occurrence_id'] = approved.occurrence_id(source)
+
+        for source in (formula_alert('sol_g65'), selected_formula_alert('ct009'), doge, doge_short):
+            with self.subTest(rule=source['rule_id'], side=source['side']):
+                self.assertEqual(approved.validate(source), source)
+                self.t = approved.moment_ms(source['approved_at']) + 1000
+                self.release['entry_expires_at_ms'] = self.t + 60000
+                role = 'long_account' if source['side'] == 'LONG' else 'short_account'
+                route = live.roles.route_for(self.env, role)
+                self.request.update(attempt_at_ms=self.t, prepared_at_ms=self.t, nonce=self.t)
+                self.request['proposal'].update(account=route['account'], role=role,
+                    card_id=source['occurrence_id'], symbol=source['symbol'],
+                    observed_at_ms=self.t, source_at=source['source_at'],
+                    source_expires_at=source['expires_at'])
+                self.context.update(source=source, current_source=dict(source=source,
+                    plan_digest=approved.plan_digest(source), entry_permission='WAITING', cancellation=None),
+                    agent=route['agent'])
+                self.persisted = deepcopy(self.request)
+                with self.assertRaisesRegex(live.DefinitelyNotSubmitted, 'FORMULA_NEW_ENTRIES_DISABLED'):
+                    self.send()
+                self.key_loader.assert_not_called()
+                self.assertEqual(self.http, [])
+
     def test_price_crossing_during_signing_blocks_http(self):
         self.sign_hook = lambda _: self.context['market'].update(mark_price='2.02')
         with self.assertRaisesRegex(live.DefinitelyNotSubmitted, 'OUTSIDE_FROZEN_EXITS'): self.send()
