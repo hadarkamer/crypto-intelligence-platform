@@ -1,0 +1,95 @@
+"""Read-only startup check for Hadar's separate Render service."""
+import json
+import os
+import threading
+import time
+
+from . import checks
+from .account_balance_review import KNOWN_MODES, _perp
+from .card_sync_evidence import PublicReader
+from .two_account_execution import SERVICE as YOAV_SERVICE
+
+ADDRESS_ENV = 'HADAR_HYPERLIQUID_ACCOUNT_ADDRESS'
+DAY_MS = 86_400_000
+FILL_CAP = 2000
+_status = 'WAITING_FOR_ACCOUNT'
+
+
+def observe(account, *, info, public, now_ms):
+    """Read one bounded snapshot. Return only account-mode and inventory facts."""
+    account = checks.address(account)
+    if info.read('userRole', user=account) != {'role': 'user'}:
+        raise checks.Blocked('HYPERLIQUID_USER_ACCOUNT_REQUIRED')
+    mode = info.read('userAbstraction', user=account)
+    if mode not in KNOWN_MODES:
+        raise checks.Blocked('UNRECOGNIZED_ACCOUNT_MODE')
+    perp_state = info.read('clearinghouseState', user=account)
+    margin = _perp(perp_state)
+    total, unheld = checks.unified_usdc(info.read('spotClearinghouseState', user=account))
+    orders = public.read('frontendOpenOrders', account)
+    fills = public.read('userFillsByTime', account, start=now_ms - DAY_MS, end=now_ms)
+    if (not isinstance(orders, list) or len(orders) > 10000
+            or any(not isinstance(row, dict) or type(row.get('oid')) is not int
+                   or row['oid'] <= 0 or not isinstance(row.get('coin'), str)
+                   for row in orders)
+            or len({row['oid'] for row in orders}) != len(orders)):
+        raise checks.Blocked('INVALID_OPEN_ORDER_RESPONSE')
+    if (not isinstance(fills, list) or len(fills) > FILL_CAP
+            or any(not isinstance(row, dict) or type(row.get('oid')) is not int
+                   or row['oid'] <= 0 or type(row.get('time')) is not int
+                   or not now_ms - DAY_MS <= row['time'] <= now_ms
+                   for row in fills)):
+        raise checks.Blocked('INVALID_FILL_RESPONSE')
+    if info.read('userAbstraction', user=account) != mode:
+        raise checks.Blocked('ACCOUNT_MODE_CHANGED_DURING_READ')
+    positions = [row['position'] for row in perp_state['assetPositions']]
+    return dict(account_mode=mode, perp=margin, spot_usdc_total=format(total, 'f'),
+                spot_usdc_unheld=format(unheld, 'f'),
+                position_symbols=sorted(row['coin'] for row in positions
+                                        if checks.number(row['szi'], signed=True)),
+                open_orders=len(orders), open_order_symbols=sorted({row['coin'] for row in orders}),
+                fills_in_last_24h=len(fills), fill_page_at_limit=len(fills) == FILL_CAP)
+
+
+def _startup(env):
+    global _status
+    account = env.get(ADDRESS_ENV, '')
+    if not account:
+        return
+    # No journal or signer may be provisioned on the account-read deployment.
+    if (env.get('RENDER_SERVICE_ID') == YOAV_SERVICE
+            or any(value for name, value in env.items() if name.startswith('HL_TESTNET_'))):
+        _status = 'READ_ONLY_SERVICE_CONFIGURATION_REQUIRED'
+        return
+    _status = 'READING_ACCOUNT'
+    try:
+        account = checks.address(account)
+        record = observe(account, info=checks.InfoReader(), public=PublicReader(),
+                         now_ms=time.time_ns() // 1_000_000)
+        _status = 'ACCOUNT_OBSERVED'
+        print(json.dumps({'hadar_account_read': record}, sort_keys=True), flush=True)
+    except checks.Blocked as exc:
+        _status = str(exc)
+    except (ValueError, OSError):
+        _status = 'ACCOUNT_READ_UNAVAILABLE'
+    print(json.dumps({'hadar_account_read_status': _status}), flush=True)
+
+
+def post_worker_init(_worker):
+    # Gunicorn uses a single worker. The HTTP handler never triggers a read.
+    if os.environ.get(ADDRESS_ENV):
+        threading.Thread(target=_startup, args=(os.environ,), daemon=True,
+                         name='hadar-account-read').start()
+
+
+def application(environ, start_response):
+    if (environ.get('REQUEST_METHOD') not in ('GET', 'HEAD')
+            or environ.get('PATH_INFO') != '/healthz' or environ.get('QUERY_STRING')):
+        start_response('404 Not Found', [('Content-Length', '0')])
+        return [b'']
+    body = json.dumps(dict(service='hadar-trade-manager', mode='read_only',
+                           account_read_status=_status, execution_enabled=False)).encode()
+    start_response('200 OK', [('Content-Type', 'application/json'),
+                              ('Content-Length', str(len(body))),
+                              ('Cache-Control', 'no-store')])
+    return [b'' if environ['REQUEST_METHOD'] == 'HEAD' else body]
