@@ -122,7 +122,9 @@ class InfoReader:
                                {'Content-Type': 'application/json', 'Accept': 'application/json'})
             response = connection.getresponse()
             if response.status != 200:
-                raise Blocked('READ_UNAVAILABLE')
+                error = Blocked('READ_UNAVAILABLE')
+                error.http_status = response.status
+                raise error
             raw = response.read(MAX_BYTES + 1)
             if len(raw) > MAX_BYTES or time.monotonic() - started > 8:
                 raise Blocked('RESPONSE_BOUND_EXCEEDED')

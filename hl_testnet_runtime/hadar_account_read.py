@@ -1,4 +1,5 @@
 """Read-only startup check for Hadar's separate Render service."""
+from contextlib import contextmanager
 import json
 import os
 import threading
@@ -12,36 +13,65 @@ from .two_account_execution import SERVICE as YOAV_SERVICE
 ADDRESS_ENV = 'HADAR_HYPERLIQUID_ACCOUNT_ADDRESS'
 DAY_MS = 86_400_000
 FILL_CAP = 2000
+VERIFIED_SECTIONS = ('balance_and_margin', 'positions', 'open_orders', 'fills_last_24h')
 _status = 'WAITING_FOR_ACCOUNT'
 
 
-def observe(account, *, info, public, now_ms):
+@contextmanager
+def _read_stage(name, report_failure):
+    try:
+        yield
+    except (ValueError, OSError, TypeError, KeyError) as exc:
+        if report_failure is not None:
+            report_failure(name, exc)
+        raise
+
+
+def _log_read_failure(stage, error):
+    detail = dict(stage=stage, error_type=type(error).__name__)
+    cause = error.__cause__ or error.__context__
+    if cause is not None:
+        detail['cause_type'] = type(cause).__name__
+    status = getattr(error, 'http_status', None)
+    if type(status) is int and 100 <= status <= 599:
+        detail['http_status'] = status
+    print(json.dumps({'hadar_account_read_failure': detail}, sort_keys=True), flush=True)
+
+
+def observe(account, *, info, public, now_ms, report_failure=None):
     """Read one bounded snapshot. Return only account-mode and inventory facts."""
     account = checks.address(account)
-    if info.read('userRole', user=account) != {'role': 'user'}:
-        raise checks.Blocked('HYPERLIQUID_USER_ACCOUNT_REQUIRED')
-    mode = info.read('userAbstraction', user=account)
-    if mode not in KNOWN_MODES:
-        raise checks.Blocked('UNRECOGNIZED_ACCOUNT_MODE')
-    perp_state = info.read('clearinghouseState', user=account)
-    margin = _perp(perp_state)
-    total, unheld = checks.unified_usdc(info.read('spotClearinghouseState', user=account))
-    orders = public.read('frontendOpenOrders', account)
-    fills = public.read('userFillsByTime', account, start=now_ms - DAY_MS, end=now_ms)
-    if (not isinstance(orders, list) or len(orders) > 10000
-            or any(not isinstance(row, dict) or type(row.get('oid')) is not int
-                   or row['oid'] <= 0 or not isinstance(row.get('coin'), str)
-                   for row in orders)
-            or len({row['oid'] for row in orders}) != len(orders)):
-        raise checks.Blocked('INVALID_OPEN_ORDER_RESPONSE')
-    if (not isinstance(fills, list) or len(fills) > FILL_CAP
-            or any(not isinstance(row, dict) or type(row.get('oid')) is not int
-                   or row['oid'] <= 0 or type(row.get('time')) is not int
-                   or not now_ms - DAY_MS <= row['time'] <= now_ms
-                   for row in fills)):
-        raise checks.Blocked('INVALID_FILL_RESPONSE')
-    if info.read('userAbstraction', user=account) != mode:
-        raise checks.Blocked('ACCOUNT_MODE_CHANGED_DURING_READ')
+    with _read_stage('userRole', report_failure):
+        if info.read('userRole', user=account) != {'role': 'user'}:
+            raise checks.Blocked('HYPERLIQUID_USER_ACCOUNT_REQUIRED')
+    with _read_stage('userAbstraction', report_failure):
+        mode = info.read('userAbstraction', user=account)
+        if mode not in KNOWN_MODES:
+            raise checks.Blocked('UNRECOGNIZED_ACCOUNT_MODE')
+    with _read_stage('clearinghouseState', report_failure):
+        perp_state = info.read('clearinghouseState', user=account)
+        margin = _perp(perp_state)
+    with _read_stage('spotClearinghouseState', report_failure):
+        total, unheld = checks.unified_usdc(info.read('spotClearinghouseState', user=account))
+    with _read_stage('frontendOpenOrders', report_failure):
+        orders = public.read('frontendOpenOrders', account)
+        if (not isinstance(orders, list) or len(orders) > 10000
+                or any(not isinstance(row, dict) or type(row.get('oid')) is not int
+                       or row['oid'] <= 0 or not isinstance(row.get('coin'), str)
+                       for row in orders)
+                or len({row['oid'] for row in orders}) != len(orders)):
+            raise checks.Blocked('INVALID_OPEN_ORDER_RESPONSE')
+    with _read_stage('userFillsByTime', report_failure):
+        fills = public.read('userFillsByTime', account, start=now_ms - DAY_MS, end=now_ms)
+        if (not isinstance(fills, list) or len(fills) > FILL_CAP
+                or any(not isinstance(row, dict) or type(row.get('oid')) is not int
+                       or row['oid'] <= 0 or type(row.get('time')) is not int
+                       or not now_ms - DAY_MS <= row['time'] <= now_ms
+                       for row in fills)):
+            raise checks.Blocked('INVALID_FILL_RESPONSE')
+    with _read_stage('userAbstractionRecheck', report_failure):
+        if info.read('userAbstraction', user=account) != mode:
+            raise checks.Blocked('ACCOUNT_MODE_CHANGED_DURING_READ')
     positions = [row['position'] for row in perp_state['assetPositions']]
     return dict(account_mode=mode, perp=margin, spot_usdc_total=format(total, 'f'),
                 spot_usdc_unheld=format(unheld, 'f'),
@@ -63,14 +93,12 @@ def _startup(env):
         return
     _status = 'READING_ACCOUNT'
     try:
-        account = checks.address(account)
-        record = observe(account, info=checks.InfoReader(), public=PublicReader(),
-                         now_ms=time.time_ns() // 1_000_000)
+        observe(account, info=checks.InfoReader(), public=PublicReader(),
+                now_ms=time.time_ns() // 1_000_000, report_failure=_log_read_failure)
         _status = 'ACCOUNT_OBSERVED'
-        print(json.dumps({'hadar_account_read': record}, sort_keys=True), flush=True)
     except checks.Blocked as exc:
         _status = str(exc)
-    except (ValueError, OSError):
+    except (ValueError, OSError, TypeError, KeyError):
         _status = 'ACCOUNT_READ_UNAVAILABLE'
     print(json.dumps({'hadar_account_read_status': _status}), flush=True)
 
@@ -87,8 +115,10 @@ def application(environ, start_response):
             or environ.get('PATH_INFO') != '/healthz' or environ.get('QUERY_STRING')):
         start_response('404 Not Found', [('Content-Length', '0')])
         return [b'']
+    status = _status
     body = json.dumps(dict(service='hadar-trade-manager', mode='read_only',
-                           account_read_status=_status, execution_enabled=False)).encode()
+                           account_read_status=status, execution_enabled=False,
+                           verified_sections=VERIFIED_SECTIONS if status == 'ACCOUNT_OBSERVED' else ())).encode()
     start_response('200 OK', [('Content-Type', 'application/json'),
                               ('Content-Length', str(len(body))),
                               ('Cache-Control', 'no-store')])

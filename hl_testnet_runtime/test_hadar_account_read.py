@@ -3,6 +3,7 @@ import io
 import json
 import unittest
 from contextlib import redirect_stdout
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from wsgiref.util import setup_testing_defaults
 
@@ -77,6 +78,7 @@ class HadarReadOnlyTests(unittest.TestCase):
                 self.assertTrue(response.call_args.args[0].startswith(want))
                 if method == 'GET':
                     self.assertIs(json.loads(body)['execution_enabled'], False)
+                    self.assertEqual(json.loads(body)['verified_sections'], [])
                     self.assertNotIn(ADDRESS.encode(), body)
             observe.assert_not_called()
 
@@ -98,5 +100,47 @@ class HadarReadOnlyTests(unittest.TestCase):
               redirect_stdout(io.StringIO()) as out):
             read._startup({read.ADDRESS_ENV: ADDRESS})
             self.assertEqual(read._status, 'ACCOUNT_OBSERVED')
-            self.assertNotIn(ADDRESS, out.getvalue())
+            self.assertEqual(json.loads(out.getvalue()),
+                             {'hadar_account_read_status': 'ACCOUNT_OBSERVED'})
+            health = json.loads(b''.join(read.application(
+                dict(REQUEST_METHOD='GET', PATH_INFO='/healthz'), Mock())))
+            self.assertEqual(health['verified_sections'], list(read.VERIFIED_SECTIONS))
+            self.assertNotIn('spot_usdc_total', health)
         self.assertEqual(self.info.read.call_count + self.public.read.call_count, 7)
+
+    def test_transport_http_status_is_logged_without_the_request_or_response(self):
+        for failed_stage in ('spotClearinghouseState', 'userFillsByTime'):
+            with self.subTest(stage=failed_stage):
+                connection = Mock()
+                def response():
+                    method, path, raw, _ = connection.request.call_args.args
+                    self.assertEqual((method, path), ('POST', '/info'))
+                    stage = json.loads(raw)['type']
+                    if stage == failed_stage:
+                        return SimpleNamespace(status=429, read=Mock(
+                            side_effect=AssertionError('Do not read rejected response body')))
+                    return SimpleNamespace(status=200,
+                        read=lambda _: json.dumps(self.responses[stage]).encode())
+                connection.getresponse.side_effect = response
+                with (patch.object(read.checks.http.client, 'HTTPSConnection', return_value=connection),
+                      patch.dict(read.os.environ, {}, clear=True),
+                      patch.object(read, '_status', 'WAITING_FOR_ACCOUNT'),
+                      patch.object(read.time, 'time_ns', return_value=NOW * 1000000),
+                      redirect_stdout(io.StringIO()) as out):
+                    read._startup({read.ADDRESS_ENV: ADDRESS})
+                detail, _ = [json.loads(line) for line in out.getvalue().splitlines()]
+                self.assertEqual(detail['hadar_account_read_failure'], dict(
+                    stage=failed_stage, http_status=429,
+                    error_type='Blocked' if failed_stage == 'spotClearinghouseState' else 'SyncError'))
+                self.assertNotIn(ADDRESS, out.getvalue())
+
+    def test_network_cause_is_logged_by_type_only(self):
+        with redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(ValueError):
+                with read._read_stage('frontendOpenOrders', read._log_read_failure):
+                    try:
+                        raise TimeoutError(ADDRESS)
+                    except TimeoutError:
+                        raise ValueError('private detail ' + ADDRESS) from None
+        self.assertEqual(json.loads(out.getvalue())['hadar_account_read_failure'], dict(
+            stage='frontendOpenOrders', error_type='ValueError', cause_type='TimeoutError'))
