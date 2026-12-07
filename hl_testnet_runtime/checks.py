@@ -124,6 +124,8 @@ class InfoReader:
             if response.status != 200:
                 error = Blocked('READ_UNAVAILABLE')
                 error.http_status = response.status
+                if response.status == 429:
+                    error.retry_after = response.getheader('Retry-After')
                 raise error
             raw = response.read(MAX_BYTES + 1)
             if len(raw) > MAX_BYTES or time.monotonic() - started > 8:

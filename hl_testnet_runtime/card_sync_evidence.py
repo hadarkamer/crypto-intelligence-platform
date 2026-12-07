@@ -147,6 +147,8 @@ class PublicReader:
             if response.status != 200:
                 error = SyncError('PUBLIC_READ_UNAVAILABLE')
                 error.http_status = response.status
+                if response.status == 429:
+                    error.retry_after = response.getheader('Retry-After')
                 raise error
             raw = response.read(checks.MAX_BYTES+1)
             if len(raw) > checks.MAX_BYTES: raise SyncError('PUBLIC_RESPONSE_TOO_LARGE')

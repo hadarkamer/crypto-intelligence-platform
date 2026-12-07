@@ -117,7 +117,7 @@ class HadarReadOnlyTests(unittest.TestCase):
                     self.assertEqual((method, path), ('POST', '/info'))
                     stage = json.loads(raw)['type']
                     if stage == failed_stage:
-                        return SimpleNamespace(status=429, read=Mock(
+                        return SimpleNamespace(status=429, getheader=lambda _: '121', read=Mock(
                             side_effect=AssertionError('Do not read rejected response body')))
                     return SimpleNamespace(status=200,
                         read=lambda _: json.dumps(self.responses[stage]).encode())
@@ -144,3 +144,47 @@ class HadarReadOnlyTests(unittest.TestCase):
                         raise ValueError('private detail ' + ADDRESS) from None
         self.assertEqual(json.loads(out.getvalue())['hadar_account_read_failure'], dict(
             stage='frontendOpenOrders', error_type='ValueError', cause_type='TimeoutError'))
+
+    def test_rate_limited_startup_waits_then_reads_a_complete_fresh_snapshot(self):
+        self.responses['userFillsByTime'] = []
+        retryable = read.checks.Blocked('READ_UNAVAILABLE')
+        retryable.http_status = 429
+        retryable.retry_after = '75'
+        baseline = self.info.read.side_effect
+        def read_info(kind, **kwargs):
+            if self.info.read.call_count == 1:
+                raise retryable
+            return baseline(kind, **kwargs)
+        self.info.read.side_effect = read_info
+        later = NOW + 75_000
+        with (patch.object(read.checks, 'InfoReader', return_value=self.info),
+              patch.object(read, 'PublicReader', return_value=self.public),
+              patch.object(read, '_status', 'WAITING_FOR_ACCOUNT'),
+              patch.object(read.time, 'time_ns', side_effect=(NOW * 1000000, later * 1000000)),
+              patch.object(read.time, 'sleep') as sleep,
+              redirect_stdout(io.StringIO()) as out):
+            read._startup({read.ADDRESS_ENV: ADDRESS})
+            self.assertEqual(read._status, 'ACCOUNT_OBSERVED')
+        sleep.assert_called_once_with(75)
+        self.public.read.assert_called_with('userFillsByTime', ADDRESS,
+                                            start=later - read.DAY_MS, end=later)
+        self.assertEqual(self.info.read.call_count + self.public.read.call_count, 8)
+        self.assertNotIn(ADDRESS, out.getvalue())
+        self.assertEqual(json.loads(out.getvalue().splitlines()[-1]),
+                         {'hadar_account_read_status': 'ACCOUNT_OBSERVED'})
+
+    def test_repeated_rate_limit_stays_read_only_and_does_not_retry_forever(self):
+        retryable = read.checks.Blocked('READ_UNAVAILABLE')
+        retryable.http_status = 429
+        self.info.read.side_effect = retryable
+        with (patch.object(read.checks, 'InfoReader', return_value=self.info),
+              patch.object(read, 'PublicReader', return_value=self.public),
+              patch.object(read, '_status', 'WAITING_FOR_ACCOUNT'),
+              patch.object(read.time, 'sleep') as sleep,
+              redirect_stdout(io.StringIO()) as out):
+            read._startup({read.ADDRESS_ENV: ADDRESS})
+            self.assertEqual(read._status, 'READ_UNAVAILABLE')
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(self.info.read.call_count, 3)
+        self.public.read.assert_not_called()
+        self.assertNotIn(ADDRESS, out.getvalue())

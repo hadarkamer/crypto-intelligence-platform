@@ -1,6 +1,8 @@
 """Read-only startup check for Hadar's separate Render service."""
 from contextlib import contextmanager
+from email.utils import parsedate_to_datetime
 import json
+import math
 import os
 import threading
 import time
@@ -14,6 +16,9 @@ ADDRESS_ENV = 'HADAR_HYPERLIQUID_ACCOUNT_ADDRESS'
 DAY_MS = 86_400_000
 FILL_CAP = 2000
 VERIFIED_SECTIONS = ('balance_and_margin', 'positions', 'open_orders', 'fills_last_24h')
+RATE_LIMIT_COOLDOWN_SECONDS = 65
+MAX_RATE_LIMIT_WAIT_SECONDS = 120
+MAX_RATE_LIMIT_RETRIES = 2
 _status = 'WAITING_FOR_ACCOUNT'
 
 
@@ -36,6 +41,37 @@ def _log_read_failure(stage, error):
     if type(status) is int and 100 <= status <= 599:
         detail['http_status'] = status
     print(json.dumps({'hadar_account_read_failure': detail}, sort_keys=True), flush=True)
+
+
+def _retry_delay(header):
+    if not header:
+        return RATE_LIMIT_COOLDOWN_SECONDS
+    try:
+        if header.isascii() and header.isdecimal():
+            seconds = int(header)
+        else:
+            when = parsedate_to_datetime(header)
+            seconds = math.ceil(when.timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError):
+        return RATE_LIMIT_COOLDOWN_SECONDS
+    return max(seconds, RATE_LIMIT_COOLDOWN_SECONDS)
+
+
+def _observe_with_rate_limit_backoff(account, *, info, public):
+    for attempt in range(MAX_RATE_LIMIT_RETRIES + 1):
+        try:
+            return observe(account, info=info, public=public,
+                           now_ms=time.time_ns() // 1_000_000,
+                           report_failure=_log_read_failure)
+        except ValueError as exc:
+            if getattr(exc, 'http_status', None) != 429 or attempt >= MAX_RATE_LIMIT_RETRIES:
+                raise
+            delay = _retry_delay(getattr(exc, 'retry_after', None))
+            if delay > MAX_RATE_LIMIT_WAIT_SECONDS:
+                raise
+            print(json.dumps({'hadar_account_read_retry': dict(
+                http_status=429, retry=attempt + 1, delay_seconds=delay)}), flush=True)
+            time.sleep(delay)
 
 
 def observe(account, *, info, public, now_ms, report_failure=None):
@@ -93,8 +129,8 @@ def _startup(env):
         return
     _status = 'READING_ACCOUNT'
     try:
-        observe(account, info=checks.InfoReader(), public=PublicReader(),
-                now_ms=time.time_ns() // 1_000_000, report_failure=_log_read_failure)
+        _observe_with_rate_limit_backoff(account, info=checks.InfoReader(),
+                                         public=PublicReader())
         _status = 'ACCOUNT_OBSERVED'
     except checks.Blocked as exc:
         _status = str(exc)
