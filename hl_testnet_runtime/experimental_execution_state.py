@@ -40,10 +40,10 @@ def initial(routes, not_before_ms):
                 routes=accounts, sources={}, trades={}, requests={}, snapshots={}, budget=[], events=[])
 
 
-def checked(raw, checksum):
+def checked(raw, checksum, *, domain='software'):
     value = json.loads(raw) if isinstance(raw, str) else raw
     if (life.digest(value) != checksum or value.get('version') != VERSION
-            or value.get('domain') != 'software'):
+            or value.get('domain') != domain):
         raise StateError('ISOLATED_STATE_INTEGRITY_FAILURE')
     return deepcopy(value)
 
@@ -147,7 +147,7 @@ class PostgresExecutionState(HistoryMixin):
         life.moment(not_before_ms)
         config = account_policy(recipient, roster)
         accounts = {role: self.account for role in ('long_account', 'short_account')}
-        self._initialize(dict(version=VERSION, domain='software', revision=0,
+        self._initialize(dict(version=VERSION, domain=self.domain, revision=0,
             not_before_ms=not_before_ms, routes=accounts, account_policy=config,
             sources={}, trades={}, requests={}, snapshots={}, budget=[], events=[]))
 

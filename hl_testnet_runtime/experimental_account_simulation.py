@@ -33,7 +33,9 @@ def account_policy(recipient, roster):
 
 
 def scoped(state):
-    return state.get('domain') == 'software' and state.get('account_policy') is not None
+    policy = state.get('account_policy')
+    return policy is not None and (state.get('domain') == 'software'
+        or state.get('domain') == 'mainnet' and policy == account_policy(HADAR, ACTIVE_SHORTS))
 
 
 def allows(state, message):

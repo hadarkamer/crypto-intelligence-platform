@@ -113,9 +113,12 @@ class PublicReader:
     def read(self, kind, account, *, oid=None, start=None, end=None):
         body = {'type':kind, 'user':life.address(account)}
         if kind == 'orderStatus' and start is None and end is None:
-            life.ident(oid, r'[0-9]{1,20}')
-            if not 0 < int(oid) < 2**64: raise SyncError('INVALID_ORDER_ID')
-            body['oid'] = int(oid)
+            life.ident(oid, r'(?:[0-9]{1,20}|0x[0-9a-f]{32})')
+            if oid.startswith('0x'):
+                body['oid'] = oid
+            else:
+                if not 0 < int(oid) < 2**64: raise SyncError('INVALID_ORDER_ID')
+                body['oid'] = int(oid)
         elif kind in ('userFillsByTime', 'userFunding') and oid is None:
             life.moment(start); life.moment(end)
             if end < start or kind == 'userFunding' and end-start > DAY_MS:

@@ -8,6 +8,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from eth_account import Account
+from hyperliquid.utils.signing import recover_agent_or_user_from_l1_action
+
 import approved_alert_contract as contract
 from approved_alert_fixtures import formula_alert, maxpain_alert, selected_formula_alert
 from experimental_execution_fixtures import BASE as SOURCE_TIME
@@ -15,6 +18,7 @@ from experimental_execution_fixtures import BASE as SOURCE_TIME
 from . import experimental_plan_intake as intake
 from . import experimental_execution_runtime as runtime
 from .experimental_runtime_owner import OwnerError, ProcessLease
+from .hadar_dispatch import HadarDispatchError, signed_payload
 from . import hadar_release as release
 from . import hadar_release_observation as observation
 from . import hadar_signal_relay as relay
@@ -38,6 +42,7 @@ class RawVenue:
         self.max_size = '30'
         self.margin = '50'
         self.link = ADDRESS
+        self.agent = AGENT
         self.rate_limit = None
         self.attempts = []
         self.mark = '100'
@@ -56,7 +61,7 @@ class RawVenue:
         if name not in ('metaAndAssetCtxs', 'userRole'):
             assert (user or address) == ADDRESS
         if name == 'userRole':
-            assert user == AGENT
+            assert user == self.agent
             return {'role': 'agent', 'data': {'user': self.link}}
         if name == 'userAbstraction':
             if self.stale:
@@ -84,6 +89,26 @@ class RawVenue:
         raise AssertionError(name)
 
 
+class SignedVenue(AccountVenue):
+    """Mock exchange that rejects a signature or action that would not verify."""
+    def __init__(self, store, observer, owner):
+        super().__init__(store.account)
+        self.store, self.observer, self.owner = store, observer, owner
+        self.entries_enabled = True
+        self.envelopes = []
+
+    def send(self, request, *, admission):
+        payload = signed_payload(self.store, self.observer, request, self.owner,
+            entries_enabled=self.entries_enabled)
+        signer = recover_agent_or_user_from_l1_action(payload['action'], payload['signature'],
+            None, payload['nonce'], payload['expiresAfter'], True)
+        assert signer.lower() == self.observer.info.agent
+        assert payload['action'] == request['proposal']['action']
+        assert self.now() < payload['expiresAfter']
+        self.envelopes.append(payload)
+        return super().send(request, admission=admission)
+
+
 class ConfigurationTests(unittest.TestCase):
     def test_explicit_database_and_off_switch(self):
         self.assertRaisesRegex(ValueError, 'DEDICATED_HADAR_DATABASE_REQUIRED', HadarJournal,
@@ -109,7 +134,7 @@ class ConfigurationTests(unittest.TestCase):
 
 
 @unittest.skipUnless(CI, 'Requires disposable loopback PostgreSQL')
-class ReadinessPostgresTests(unittest.TestCase):
+class DeliveryPostgresFixture(unittest.TestCase):
     def setUp(self):
         for target in ('http.client.HTTPSConnection', 'socket.create_connection',
                        'hyperliquid_testnet_executor._wallet', 'hyperliquid_testnet_executor._signed_body'):
@@ -146,7 +171,15 @@ class ReadinessPostgresTests(unittest.TestCase):
         if self.outages:
             self.outages -= 1
             raise OSError('SIMULATED_HADAR_OUTAGE')
-        return self.service.accept(body, headers)
+        status, receipt = release.serve(self.service, {
+            'REQUEST_METHOD': 'POST', 'PATH_INFO': intake.PATH, 'QUERY_STRING': '',
+            'CONTENT_TYPE': 'application/json', 'CONTENT_LENGTH': str(len(body)),
+            'wsgi.input': io.BytesIO(body),
+            'HTTP_X_PLAN_TIMESTAMP': headers['X-Plan-Timestamp'],
+            'HTTP_X_PLAN_SIGNATURE': headers['X-Plan-Signature']})
+        if status != '200 OK':
+            raise ValueError('SIMULATED_HADAR_RECEIPT_UNAVAILABLE')
+        return receipt
 
     def publish(self, msg, *, source_key='test-scope'):
         with self.journal._transaction() as conn:
@@ -169,6 +202,20 @@ class ReadinessPostgresTests(unittest.TestCase):
     def short(self, family='sol_sff1361', cycle='test'):
         return selected_formula_alert(family, reference_ms=SOURCE_TIME + 60_000, cycle=cycle)
 
+    def signed_venue(self):
+        owner = ProcessLease.for_ci(self.journal)
+        self.addCleanup(owner.release)
+        self.assertTrue(owner.acquire())
+        fake_wallet_key = '37' * 32
+        self.venue.agent = Account.from_key(fake_wallet_key).address.lower()
+        observer = observation.AccountObserver(ADDRESS, {observation.KEY_ENV: fake_wallet_key},
+            self.venue, self.venue, lambda: venue.now())
+        venue = SignedVenue(self.store, observer, owner)
+        venue.t = self.venue.now()
+        return venue
+
+
+class ReadinessPostgresTests(DeliveryPostgresFixture):
     def test_queue_compaction_outage_restart_and_shadow_end_to_end(self):
         sol = self.short()
         self.publish(sol)
@@ -268,13 +315,17 @@ class ReadinessPostgresTests(unittest.TestCase):
         self.publish(sol)
         self.assertEqual(self.http.tick()['delivered'], 1)
         self.assertEqual(self.service.tick()[sol['occurrence_id']]['decision'], 'WOULD_ENTER')
-        mock_venue = AccountVenue(ADDRESS)
-        mock_venue.t = self.venue.now()
+        mock_venue = self.signed_venue()
         first = runtime.IsolatedExecutionRuntime(self.store, mock_venue, mode=runtime.MODE)
         mock_venue.lose_reply = True
         self.assertEqual(first.run_once()['status'], 'OUTCOME_UNKNOWN_RECONCILIATION_REQUIRED')
         self.assertEqual(len(mock_venue.requests), 1)
+        with self.assertRaisesRegex(HadarDispatchError, 'HADAR_EXACT_UNCLAIMED_REQUEST_REQUIRED'):
+            signed_payload(self.store, mock_venue.observer, mock_venue.requests[0],
+                mock_venue.owner, entries_enabled=True)
         self.service = self.reopen()
+        mock_venue.store = self.service.store
+        mock_venue.entries_enabled = False
         pending = self.short('xrp_liquidity_inverse', 'after-halt')
         self.publish(pending)
         self.assertEqual(self.http.tick()['delivered'], 1)
@@ -287,10 +338,48 @@ class ReadinessPostgresTests(unittest.TestCase):
                          {'ENTRY': 'OBSERVED', 'STOP': 'OBSERVED', 'TAKE_PROFIT': 'OBSERVED'})
         self.assertNotIn(pending['occurrence_id'], saved['trades'])
         self.assertEqual(len(mock_venue.requests), 3)
+        self.assertEqual(len(mock_venue.envelopes), 3)
+        self.assertEqual(len({payload['nonce'] for payload in mock_venue.envelopes}), 3)
+        self.assertEqual(mock_venue.envelopes[0]['expiresAfter'],
+            min(mock_venue.requests[0]['nonce'] + 15_000, contract.moment_ms(sol['expires_at'])))
         for leg in ('STOP', 'TAKE_PROFIT'):
             leg_order = mock_venue.orders[mock_venue.oid(leg)]['view']['wire_order']
             self.assertEqual(leg_order['s'], '2')
             self.assertTrue(leg_order['r'])
+
+    def test_signed_full_fill_with_original_stop_and_take(self):
+        sol = self.short()
+        self.publish(sol)
+        self.assertEqual(self.http.tick()['delivered'], 1)
+        venue = self.signed_venue()
+        worker = runtime.IsolatedExecutionRuntime(self.store, venue, mode=runtime.MODE)
+        self.assertEqual(worker.run_once()['operation'], 'ENTRY')
+        entry = venue.oid('ENTRY')
+        quantity = venue.orders[entry]['view']['wire_order']['s']
+        venue.fill(entry, quantity)
+        for _ in range(3):
+            worker.run_once()
+        self.assertEqual([row['operation'] for row in venue.audit], ['ENTRY', 'CREATE_EXIT', 'CREATE_EXIT'])
+        stop, take = (env['action']['orders'][0] for env in venue.envelopes[1:])
+        self.assertEqual(stop['t']['trigger']['tpsl'], 'sl')
+        self.assertEqual(take['t']['trigger']['tpsl'], 'tp')
+        self.assertTrue(all(order['r'] and order['b'] and order['s'] == quantity for order in (stop, take)))
+        saved = self.store.load()['trades'][sol['occurrence_id']]
+        self.assertEqual((stop['p'], take['p']), (saved['prices']['stop'], saved['prices']['take_profit']))
+
+    def test_wrong_wallet_stops_before_signature_claim_and_mock_transport(self):
+        sol = self.short()
+        self.publish(sol)
+        self.assertEqual(self.http.tick()['delivered'], 1)
+        venue = self.signed_venue()
+        self.venue.link = '0x' + 'ab' * 20
+        worker = runtime.IsolatedExecutionRuntime(self.store, venue, mode=runtime.MODE)
+        self.assertEqual(worker.run_once()['status'], 'OUTCOME_UNKNOWN_RECONCILIATION_REQUIRED')
+        self.assertFalse(venue.envelopes)
+        self.assertFalse(venue.requests)
+        saved = list(self.store.load()['requests'].values())
+        self.assertEqual(len(saved), 1)
+        self.assertNotIn('hadar_signature_claim_at_ms', saved[0])
 
     def test_owner_is_single_on_the_dedicated_postgres(self):
         first, second = (ProcessLease.for_ci(self.journal) for _ in range(2))

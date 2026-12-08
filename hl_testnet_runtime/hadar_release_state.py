@@ -50,8 +50,6 @@ class HadarReadinessState(PostgresExecutionState):
     def _bind(self, journal, account, not_before_ms):
         self.journal = journal
         self.account = life.address(account)
-        self.schema = SCHEMA
-        self.lock = 1729048491
         self.not_before_ms = life.moment(not_before_ms)
         self.policy = account_policy(HADAR, ACTIVE_SHORTS)
         self.routes = dict(long_account=self.account, short_account=self.account)
@@ -66,8 +64,18 @@ class HadarReadinessState(PostgresExecutionState):
         self.mutate(save_allocations)
 
     def _checked(self, raw, checksum):
-        state = checked(raw, checksum)
+        state = checked(raw, checksum, domain=self.domain)
         if (state['routes'] != self.routes or state['not_before_ms'] != self.not_before_ms
                 or state.get('account_policy') != self.policy):
             raise StateError('HADAR_JOURNAL_IDENTITY_CHANGED')
         return state
+
+    schema = SCHEMA
+    lock = 1729048491
+
+
+class HadarTradingState(HadarReadinessState):
+    """Separate journal identity and cutover fence for actual exchange requests."""
+    domain = 'mainnet'
+    schema = 'hl_hadar_execution_v1'
+    lock = 1729048492

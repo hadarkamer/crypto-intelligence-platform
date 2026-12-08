@@ -57,6 +57,29 @@ def _signature(value):
     return deepcopy(value)
 
 
+def post_exchange(body, *, action_kind, account, agent=None, on_request):
+    """Send the already-admitted action once and retain only normalized evidence."""
+    connection = None
+    try:
+        connection = http.client.HTTPSConnection(HOST, timeout=4)
+        on_request()
+        connection.request('POST', '/exchange', body, {'Content-Type': 'application/json'})
+        response = connection.getresponse()
+        raw = response.read(checks.MAX_BYTES + 1)
+        if response.status != 200 or len(raw) > checks.MAX_BYTES:
+            raise ValueError()
+        reply = wire.normalized_reply(checks.decode(raw), action_kind, account=account, agent=agent)
+        return {k: v for k, v in reply.items() if k in ('state', 'code', 'oid', 'rejection_subject')}
+    except Exception:
+        raise LiveDispatchError('TRANSPORT_OUTCOME_UNKNOWN') from None
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
+
+
 class LiveDispatchPort:
     domain = 'mainnet'
     software_only = False
@@ -225,24 +248,7 @@ class LiveDispatchPort:
             raise DefinitelyNotSubmitted(value, exc) from None
         # Once HTTP is entered, all transport/parse failures have unknown outcome.
         # Fixed host, path, timeout, no redirect handling and no retry loop.
-        connection = None
-        try:
-            connection = http.client.HTTPSConnection(HOST, timeout=4)
+        def counted():
             self.sent += 1
-            connection.request('POST', '/exchange', body, {'Content-Type': 'application/json'})
-            response = connection.getresponse()
-            raw = response.read(checks.MAX_BYTES + 1)
-            if response.status != 200 or len(raw) > checks.MAX_BYTES:
-                raise ValueError()
-            reply = wire.normalized_reply(checks.decode(raw), action['type'],
-                account=p['account'], agent=first['agent'])
-            # Remote human text is never needed for execution or persisted here.
-            return {k: v for k, v in reply.items() if k in ('state', 'code', 'oid', 'rejection_subject')}
-        except Exception:
-            raise LiveDispatchError('TRANSPORT_OUTCOME_UNKNOWN') from None
-        finally:
-            if connection is not None:
-                try:
-                    connection.close()
-                except Exception:
-                    pass
+        return post_exchange(body, action_kind=action['type'],
+            account=p['account'], agent=first['agent'], on_request=counted)

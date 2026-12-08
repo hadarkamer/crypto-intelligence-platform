@@ -293,11 +293,8 @@ class HistoryMixin:
                 finally:
                     conn.rollback()
             return
-        if self.domain == 'mainnet':
-            from .experimental_live_state import checked, PG_SCHEMA
-        else:
-            PG_SCHEMA = self.schema
-            checked = self._checked
+        schema = self.schema
+        ready = getattr(self, '_ready', None)
         from .postgres_journal import JournalError
         # Keep the journal's identity and redacted failure policy, but configure
         # the transaction before its first SELECT establishes a snapshot.
@@ -307,10 +304,11 @@ class HistoryMixin:
                 actual = conn.execute('SELECT current_database()').fetchone()[0]
                 if actual != self.journal._parameters['dbname']:
                     raise JournalError('WRONG_DATABASE')
-                if self.domain == 'mainnet': self._ready(conn)
-                row = conn.execute(f'SELECT value,checksum FROM {PG_SCHEMA}.state WHERE singleton').fetchone()
+                if ready is not None:
+                    ready(conn)
+                row = conn.execute(f'SELECT value,checksum FROM {schema}.state WHERE singleton').fetchone()
                 if row is None: raise _error('EXPLICIT_ISOLATED_INITIALIZATION_REQUIRED')
-                yield _SQL(conn, PG_SCHEMA), checked(*row)
+                yield _SQL(conn, schema), self._checked(*row)
         except JournalError:
             raise
         except Exception:
@@ -337,25 +335,23 @@ class HistoryMixin:
                 except BaseException:
                     conn.rollback(); raise
             return
-        if self.domain == 'mainnet':
-            from .experimental_live_state import checked, PG_SCHEMA, LOCK
-        else:
-            PG_SCHEMA = self.schema
-            checked, LOCK = self._checked, self.lock
+        schema = self.schema
+        ready = getattr(self, '_ready', None)
         with self.journal._transaction() as conn:
-            conn.execute('SELECT pg_advisory_xact_lock(%s)', (LOCK,))
-            if self.domain == 'mainnet': self._ready(conn)
-            row = conn.execute(f'SELECT value,checksum FROM {PG_SCHEMA}.state WHERE singleton FOR UPDATE').fetchone()
+            conn.execute('SELECT pg_advisory_xact_lock(%s)', (self.lock,))
+            if ready is not None:
+                ready(conn)
+            row = conn.execute(f'SELECT value,checksum FROM {schema}.state WHERE singleton FOR UPDATE').fetchone()
             if row is None: raise _error('EXPLICIT_ISOLATED_INITIALIZATION_REQUIRED')
-            state = checked(*row)
+            state = self._checked(*row)
             immutable = {k:deepcopy(state[k]) for k in ('version','domain','routes','agents','not_before_ms','revision','account_policy') if k in state}
             def save():
                 if any(state.get(k)!=v for k,v in immutable.items()):
                     raise _error('TESTNET_STATE_IDENTITY_CHANGED')
                 state['revision'] += 1
-                checked(state, life.digest(state))
-                conn.execute(f'UPDATE {PG_SCHEMA}.state SET value=%s::jsonb,checksum=%s WHERE singleton', (encode(state), life.digest(state)))
-            yield _SQL(conn, PG_SCHEMA), state, save
+                self._checked(state, life.digest(state))
+                conn.execute(f'UPDATE {schema}.state SET value=%s::jsonb,checksum=%s WHERE singleton', (encode(state), life.digest(state)))
+            yield _SQL(conn, schema), state, save
 
     def initialize_history(self):
         """Explicit additive migration. Never called from a recurring cycle."""

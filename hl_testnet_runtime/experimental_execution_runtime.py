@@ -846,7 +846,7 @@ class IsolatedExecutionRuntime:
             raise RuntimeError('DURABLE_NONCE_WINDOW_EXHAUSTED_DEFER')
         state['last_nonce']=nonce
         rid=life.digest([VERSION,proposal,state.get('archived_request_count',0)+len(state['requests']),now])
-        request=dict(request_id=rid,domain='software',bucket=_lane(proposal['account'],proposal['symbol']),proposal=proposal,
+        request=dict(request_id=rid,domain=state['domain'],bucket=_lane(proposal['account'],proposal['symbol']),proposal=proposal,
             nonce=nonce,attempt_at_ms=now,prepared_at_ms=now,attempts=1,phase='OUTCOME_UNKNOWN',reply=None,observed_oid=None)
         state['requests'][rid]=request
         state['budget'].append(dict(at_ms=now,weight=weight))
@@ -908,11 +908,13 @@ class IsolatedExecutionRuntime:
                                 revision=item['revision'] + 1, updated_at=contract.iso_ms(now))
                     state['events'].append(dict(kind='ENTRY_WINDOW_EXPIRED', at_ms=now,
                                                 occurrence_id=cid))
-            state['simulation_market_blocks'] = {}
+            state['simulation_market_blocks'] = dict(context.get('unverified_lanes', {}))
             for snapshot in accounts.inventory(state, context, now):
+                lane = _lane(snapshot['account'], snapshot['symbol'])
+                if lane in state['simulation_market_blocks']:
+                    continue
                 view, reason = accounts.market_view(state, snapshot)
                 if reason:
-                    lane = _lane(snapshot['account'], snapshot['symbol'])
                     state['simulation_market_blocks'][lane] = reason
                 if view is not None:
                     self._snapshot(state, view, now, orders_only=reason is not None)
@@ -935,6 +937,7 @@ class IsolatedExecutionRuntime:
                 state.setdefault('source_condition_errors',{})[cid]='SOURCE_CANDLE_RECONCILIATION_REQUIRED'
             state['formula_states'][cid]=condition
             if cid in state['trades']:state['trades'][cid]['condition']=deepcopy(condition)
+        self._reconcile_rejections(state, context, now)
         proposal=self._maintain(state,context,now)
         unknown=any(external.request_pending(state, r) for r in state['requests'].values())
         if proposal is None and entries_enabled and not unknown:
@@ -942,6 +945,9 @@ class IsolatedExecutionRuntime:
                 proposal=self._admit(state,cid,context,now)
                 if proposal is not None:break
         return proposal
+
+    def _reconcile_rejections(self, state, context, now):
+        """A venue with definitive rejection observations may settle them here."""
 
     def run_once(self, *, entries_enabled=True):
         """One observed cycle; entry halt never disables existing protection."""
@@ -998,12 +1004,19 @@ class IsolatedExecutionRuntime:
         try:
             reply=wire.send_admitted(self.venue,request,admission)
         except Exception as exc:
-            if scoped_entry and isinstance(exc, wire.DefinitelyUnsent) and exc.matches(request):
+            if scoped and isinstance(exc, wire.DefinitelyUnsent) and exc.matches(request):
                 def abort(state):
                     current = state['requests'][request['request_id']]
-                    if current != request:
+                    if not self._certified_current(current, request, exc):
                         raise RuntimeError('EXACT_DURABLE_ATTEMPT_REQUIRED')
-                    self._abort_scoped_entry(state, current, exc.reason)
+                    if scoped_entry:
+                        self._abort_scoped_entry(state, current, exc.reason)
+                    else:
+                        current.update(phase='ABORTED_UNSENT', certified_unsent=True,
+                                       unsent_reason=exc.reason)
+                        state['events'].append(dict(kind='ABORTED_UNSENT',
+                            request_id=current['request_id'], occurrence_id=current['proposal']['card_id'],
+                            at_ms=self.venue.now(), reason=exc.reason))
                 self.store.mutate(abort)
                 return dict(status='CANCELED_BEFORE_TRANSPORT', **readiness())
             # Uncertain outcome, including lost reply: preserve committed request.
@@ -1013,6 +1026,9 @@ class IsolatedExecutionRuntime:
             if current['phase']=='OUTCOME_UNKNOWN':current['reply']=deepcopy(reply)
         self.store.mutate(receipt)
         return dict(status='SOFTWARE_ATTEMPT_RECORDED_AWAITING_OBSERVATION',operation=request['proposal']['operation'],**readiness())
+
+    def _certified_current(self, current, request, certificate):
+        return current == request
 
     def _collect(self, state):
         try:
@@ -1049,9 +1065,12 @@ class IsolatedExecutionRuntime:
             snapshots = accounts.inventory(state, context, now)
         except accounts.ObservationUnavailable:
             return 'WAITING_FOR_FRESH_ACCOUNT_OBSERVATION'
-        if (request.get('domain') != 'software' or
+        if (request.get('domain') != state['domain'] or
                 state['routes'].get(proposal['role']) != proposal['account']):
             return 'SIMULATION_ENTRY_ACCOUNT_MISMATCH'
+        blocked = context.get('unverified_lanes', {}).get(_lane(proposal['account'], proposal['symbol']))
+        if blocked:
+            return blocked
         snapshot = next(item for item in snapshots if item['symbol'] == source['symbol'])
         view, reason = accounts.market_view(state, snapshot)
         if reason:
