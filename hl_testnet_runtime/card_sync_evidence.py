@@ -144,7 +144,12 @@ class PublicReader:
                 permit.check()
             connection.request('POST','/info',json.dumps(body).encode(),{'Content-Type':'application/json'})
             response = connection.getresponse()
-            if response.status != 200: raise SyncError('PUBLIC_READ_UNAVAILABLE')
+            if response.status != 200:
+                error = SyncError('PUBLIC_READ_UNAVAILABLE')
+                error.http_status = response.status
+                if response.status == 429:
+                    error.retry_after = response.getheader('Retry-After')
+                raise error
             raw = response.read(checks.MAX_BYTES+1)
             if len(raw) > checks.MAX_BYTES: raise SyncError('PUBLIC_RESPONSE_TOO_LARGE')
             decoded = checks.decode(raw)

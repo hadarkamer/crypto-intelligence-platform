@@ -19,6 +19,7 @@ from .experimental_execution_archive import HistoryMixin
 
 VERSION = 'experimental-isolated-execution-state-v1'
 PG_SCHEMA = 'hl_experimental_isolated_worker_v1'
+PG_LOCK = 1729048361
 MAX_STATE_BYTES = 16*1024*1024
 
 
@@ -112,51 +113,84 @@ class ExecutionState(HistoryMixin):
             conn.close()
 
 
+def require_ci_journal(journal):
+    from .postgres_journal import PostgresJournal
+    if type(journal) is not PostgresJournal or journal._ci is not True:
+        raise StateError('LOOPBACK_CI_POSTGRES_REQUIRED')
+    params = journal._parameters
+    if (params.get('host') not in ('127.0.0.1', 'localhost')
+            or params.get('dbname') != 'hl_journal_ci' or params.get('sslmode') != 'disable'):
+        raise StateError('LOOPBACK_CI_POSTGRES_REQUIRED')
+
+
 class PostgresExecutionState(HistoryMixin):
     """Only disposable CI PostgreSQL on loopback; cannot use production DSNs."""
     domain = 'software'
 
-    def __init__(self, journal):
-        from .postgres_journal import PostgresJournal
-        if type(journal) is not PostgresJournal or journal._ci is not True:
-            raise StateError('LOOPBACK_CI_POSTGRES_REQUIRED')
-        p = journal._parameters
-        if p.get('host') not in ('127.0.0.1', 'localhost') or p.get('dbname') != 'hl_journal_ci' or p.get('sslmode') != 'disable':
-            raise StateError('LOOPBACK_CI_POSTGRES_REQUIRED')
+    def __init__(self, journal, *, account=None):
+        require_ci_journal(journal)
         self.journal = journal
+        self.account = life.address(account) if account is not None else None
+        self.schema = PG_SCHEMA
+        self.lock = PG_LOCK
+        if self.account:
+            # Identifiers contain a fixed prefix and the validated 40 hex digits.
+            self.schema = 'hl_sim_account_' + self.account[2:]
+            self.lock = int(life.digest(['isolated_account', self.account])[:15], 16)
+
+    def initialize_account(self, *, recipient, roster, not_before_ms):
+        from .experimental_account_simulation import account_policy
+        if self.account is None:
+            raise StateError('EXPLICIT_SIMULATION_ACCOUNT_REQUIRED')
+        life.moment(not_before_ms)
+        config = account_policy(recipient, roster)
+        accounts = {role: self.account for role in ('long_account', 'short_account')}
+        self._initialize(dict(version=VERSION, domain='software', revision=0,
+            not_before_ms=not_before_ms, routes=accounts, account_policy=config,
+            sources={}, trades={}, requests={}, snapshots={}, budget=[], events=[]))
 
     def initialize(self, routes, *, not_before_ms):
-        value = initial(routes, not_before_ms)
+        if self.account is not None:
+            raise StateError('EXPLICIT_SIMULATION_ACCOUNT_POLICY_REQUIRED')
+        self._initialize(initial(routes, not_before_ms))
+
+    def _initialize(self, value):
         with self.journal._transaction() as conn:
             self.journal._ready(conn)
-            conn.execute('SELECT pg_advisory_xact_lock(%s)', (1729048361,))
-            conn.execute(f'CREATE SCHEMA IF NOT EXISTS {PG_SCHEMA}')
-            conn.execute(f'CREATE TABLE IF NOT EXISTS {PG_SCHEMA}.state(singleton boolean PRIMARY KEY CHECK(singleton), value jsonb NOT NULL, checksum text NOT NULL)')
-            conn.execute(f'REVOKE ALL ON SCHEMA {PG_SCHEMA} FROM PUBLIC')
-            conn.execute(f'REVOKE ALL ON {PG_SCHEMA}.state FROM PUBLIC')
-            row = conn.execute(f'SELECT value,checksum FROM {PG_SCHEMA}.state WHERE singleton').fetchone()
+            conn.execute('SELECT pg_advisory_xact_lock(%s)', (self.lock,))
+            conn.execute(f'CREATE SCHEMA IF NOT EXISTS {self.schema}')
+            conn.execute(f'CREATE TABLE IF NOT EXISTS {self.schema}.state(singleton boolean PRIMARY KEY CHECK(singleton), value jsonb NOT NULL, checksum text NOT NULL)')
+            conn.execute(f'REVOKE ALL ON SCHEMA {self.schema} FROM PUBLIC')
+            conn.execute(f'REVOKE ALL ON {self.schema}.state FROM PUBLIC')
+            row = conn.execute(f'SELECT value,checksum FROM {self.schema}.state WHERE singleton').fetchone()
             if row is None:
-                conn.execute(f'INSERT INTO {PG_SCHEMA}.state VALUES(true,%s::jsonb,%s)', (encode(value), life.digest(value)))
+                conn.execute(f'INSERT INTO {self.schema}.state VALUES(true,%s::jsonb,%s)', (encode(value), life.digest(value)))
             else:
                 actual = checked(*row)
-                if actual['routes'] != value['routes'] or actual['not_before_ms'] != not_before_ms:
+                if actual['routes'] != value['routes'] or actual['not_before_ms'] != value['not_before_ms'] or (
+                        actual.get('account_policy') != value.get('account_policy')):
                     raise StateError('ISOLATED_ROUTE_OR_ACTIVATION_CHANGED')
 
     def load(self):
         with self.journal._transaction() as conn:
-            row = conn.execute(f'SELECT value,checksum FROM {PG_SCHEMA}.state WHERE singleton').fetchone()
+            row = conn.execute(f'SELECT value,checksum FROM {self.schema}.state WHERE singleton').fetchone()
             if row is None:
                 raise StateError('EXPLICIT_ISOLATED_INITIALIZATION_REQUIRED')
             return checked(*row)
 
     def mutate(self, transition):
         with self.journal._transaction() as conn:
-            conn.execute('SELECT pg_advisory_xact_lock(%s)', (1729048361,))
-            row = conn.execute(f'SELECT value,checksum FROM {PG_SCHEMA}.state WHERE singleton FOR UPDATE').fetchone()
+            conn.execute('SELECT pg_advisory_xact_lock(%s)', (self.lock,))
+            row = conn.execute(f'SELECT value,checksum FROM {self.schema}.state WHERE singleton FOR UPDATE').fetchone()
             if row is None:
                 raise StateError('EXPLICIT_ISOLATED_INITIALIZATION_REQUIRED')
             value = checked(*row)
+            immutable = {key: deepcopy(value[key]) for key in
+                         ('version', 'domain', 'routes', 'not_before_ms', 'revision', 'account_policy')
+                         if key in value}
             result = transition(value)
+            if any(value.get(key) != prior for key, prior in immutable.items()):
+                raise StateError('ISOLATED_STATE_IDENTITY_CHANGED')
             value['revision'] += 1
-            conn.execute(f'UPDATE {PG_SCHEMA}.state SET value=%s::jsonb,checksum=%s WHERE singleton', (encode(value), life.digest(value)))
+            conn.execute(f'UPDATE {self.schema}.state SET value=%s::jsonb,checksum=%s WHERE singleton', (encode(value), life.digest(value)))
         return deepcopy(result)
