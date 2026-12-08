@@ -10,7 +10,7 @@ from . import experimental_external_activity as external
 from .experimental_execution_runtime import FINAL, IsolatedExecutionRuntime, _lane, _remaining, _source_active, _sum
 from .experimental_live_dispatch import LiveDispatchError, post_exchange
 from .experimental_live_runtime import LOCAL_ENTRY_REFUSALS, TestnetExecutionRuntime
-from .experimental_price_evidence import ArchivedPriceEvidence, PriceEvidenceError
+from .experimental_price_evidence import ArchivedPriceEvidence, MAX_SAMPLE_AGE_MS, MINUTE_MS, PriceEvidenceError
 from .experimental_runtime_owner import ProcessLease
 from .hadar_account_read import _retry_delay
 from .hadar_dispatch import HadarDispatchError, signed_payload
@@ -84,6 +84,7 @@ class HadarVenue:
                 raise accounts.ObservationUnavailable('WAITING_FOR_HYPERLIQUID_RATE_LIMIT') from None
             raise accounts.ObservationUnavailable('HADAR_ACCOUNT_OBSERVATION_UNAVAILABLE') from None
         context['bars'] = {}
+        context['source_archive_errors'] = {}
         for cid, trade in state['trades'].items():
             if (trade['phase'] in FINAL or trade['source']['family'] != 'r2732'
                     or 'STOP' not in trade['order_legs'].values()):
@@ -91,10 +92,11 @@ class HadarVenue:
             try:
                 cursor = (trade.get('condition') or {}).get('cursor_ms')
                 context['bars'][cid] = self.prices.closed_bars_since(trade['source'], self.now(), cursor)
-            except PriceEvidenceError:
+            except PriceEvidenceError as exc:
                 # Idle or delayed source candles do not replace the venue stop.
                 # The established reducer retains the last verified stop.
                 context['bars'][cid] = []
+                context['source_archive_errors'][cid] = str(exc)
         return context
 
     def _check_live_lane(self, state, proposal):
@@ -243,3 +245,19 @@ class HadarExecutionRuntime(IsolatedExecutionRuntime):
         if self._rejection_key(proposal) in trade.get('rejection_circuit', {}):
             return None
         return proposal
+
+    def _conditional(self, trade, context, now):
+        price = super()._conditional(trade, context, now)
+        cid = trade['cid']
+        if cid in context['bars']:
+            bars = context['bars'][cid]
+            reason = context['source_archive_errors'].get(cid)
+            if reason is None and not bars:
+                reason = 'NO_CLOSED_SOURCE_REFERENCE_WINDOW'
+            elif reason is None and now - bars[-1]['open_at_ms'] - MINUTE_MS > MAX_SAMPLE_AGE_MS:
+                reason = 'SOURCE_CLOSED_RANGE_STALE'
+            if reason is None:
+                trade.pop('source_archive_wait_reason', None)
+            else:
+                trade['source_archive_wait_reason'] = reason
+        return price
