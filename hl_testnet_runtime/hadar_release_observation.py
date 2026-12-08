@@ -18,25 +18,31 @@ class ReadWait(ValueError):
 
 
 def verify_signer(env, account, info, *, wallet_from_key=None):
+    return linked_wallet(env, account, info, wallet_from_key=wallet_from_key)[0]
+
+
+def linked_wallet(env, account, info, *, wallet_from_key=None):
+    """Derive and prove the exact agent without returning key material to logs."""
     key = env.get(KEY_ENV)
     if not key:
-        return 'API_WALLET_NOT_CONFIGURED'
+        return 'API_WALLET_NOT_CONFIGURED', None
     try:
         if wallet_from_key is None:
             from eth_account import Account
             wallet_from_key = Account.from_key
-        agent = life.address(wallet_from_key(key).address)
+        wallet = wallet_from_key(key)
+        agent = life.address(wallet.address)
     except Exception:
-        return 'API_WALLET_KEY_INVALID'
+        return 'API_WALLET_KEY_INVALID', None
     if agent == account:
-        return 'ACCOUNT_KEY_IS_NOT_API_WALLET'
+        return 'ACCOUNT_KEY_IS_NOT_API_WALLET', None
     link = info.read('userRole', user=agent)
     try:
         if link['role'] == 'agent' and life.address(link['data']['user']) == account:
-            return 'API_WALLET_LINK_VERIFIED'
+            return 'API_WALLET_LINK_VERIFIED', wallet
     except (TypeError, KeyError, ValueError):
         pass
-    return 'API_WALLET_ACCOUNT_MISMATCH'
+    return 'API_WALLET_ACCOUNT_MISMATCH', None
 
 
 class AccountObserver:

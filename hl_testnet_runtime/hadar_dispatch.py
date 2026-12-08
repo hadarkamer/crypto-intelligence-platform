@@ -1,0 +1,96 @@
+"""Account-bound signing for the Hadar execution candidate."""
+from copy import deepcopy
+
+import approved_alert_contract as contract
+from hyperliquid.utils.signing import sign_l1_action
+
+from . import card_lifecycle as life, filled_quantity_dispatch as wire
+from .experimental_execution_runtime import _remaining, _source_active
+from .experimental_execution_state import StateError
+from .experimental_live_dispatch import _signature
+from .hadar_release_observation import linked_wallet
+from .hadar_signal_relay import permitted
+
+
+class HadarDispatchError(StateError):
+    """A redacted local refusal before any exchange write."""
+
+
+def _action(state, request, account, now):
+    proposal = request['proposal']
+    cid = proposal['card_id']
+    source = state['sources'][cid]
+    trade = state['trades'][cid]
+    action = wire.canonical_wire_action(proposal['action'])
+    if (state['account_policy']['recipient'] != 'hadar'
+            or state['routes']['short_account'] != account
+            or any(value != account for value in (trade['account'], proposal['account']))
+            or proposal['role'] != 'short_account' or trade['side'] != 'SHORT'
+            or proposal['symbol'] != trade['symbol'] or not permitted(trade['source'])):
+        raise HadarDispatchError('HADAR_EXACT_ACCOUNT_AND_FORMULA_REQUIRED')
+    if proposal['operation'] == 'ENTRY':
+        if (not permitted(source['source']) or not _source_active(source, now)
+                or proposal['source_expires_at'] != source['source']['expires_at']
+                or action['type'] != 'order' or trade['entry_request'] != request['request_id']
+                or wire.requested_order(action)['r'] is not False
+                or wire.requested_order(action)['b'] is not False):
+            raise HadarDispatchError('HADAR_ENTRY_AUTHORITY_NOT_CURRENT')
+    else:
+        oid = None
+        if action['type'] == 'cancel':
+            oid = str(action['cancels'][0]['o'])
+        if action['type'] == 'batchModify':
+            oid = str(action['modifies'][0]['oid'])
+        if oid is not None and trade['orders'].get(oid, {}).get('status') != 'OPEN':
+            raise HadarDispatchError('HADAR_OWNED_OPEN_ORDER_REQUIRED')
+        if action['type'] != 'cancel':
+            order = wire.requested_order(action)
+            if (proposal['leg'] not in ('STOP', 'TAKE_PROFIT') or order['r'] is not True
+                    or order['b'] is not True or life.number(order['s']) != _remaining(trade)):
+                raise HadarDispatchError('HADAR_EXACT_OWNED_PROTECTION_QUANTITY_REQUIRED')
+    return action
+
+
+def signed_payload(store, observer, request, owner, *, entries_enabled):
+    """Build one exact short-lived envelope from a committed attempt.
+
+    The caller supplies the account observation and owns transport. A
+    committed signature claim survives a restart or an unknown send.
+    """
+    if request['proposal']['operation'] == 'ENTRY' and entries_enabled is not True:
+        raise HadarDispatchError('HADAR_ENTRIES_DISABLED')
+    owner.verify()
+    try:
+        status, wallet = linked_wallet(observer.env, observer.account, observer.info,
+            wallet_from_key=observer.wallet_from_key)
+    except Exception:
+        raise HadarDispatchError('HADAR_SIGNER_LINK_UNAVAILABLE') from None
+    if wallet is None:
+        raise HadarDispatchError(status)
+    expires = request['nonce'] + 15_000
+    if request['proposal']['operation'] == 'ENTRY':
+        expires = min(expires, contract.moment_ms(request['proposal']['source_expires_at']))
+
+    def claim(state):
+        now = observer.now()
+        current = state['requests'].get(request['request_id'])
+        if (current != request or current['phase'] != 'OUTCOME_UNKNOWN'
+                or current.get('reply') is not None or current.get('observed_oid') is not None
+                or 'operational_retirement' in current or 'hadar_signature_claim_at_ms' in current):
+            raise HadarDispatchError('HADAR_EXACT_UNCLAIMED_REQUEST_REQUIRED')
+        if not request['attempt_at_ms'] <= now < expires:
+            raise HadarDispatchError('HADAR_DURABLE_REQUEST_EXPIRED')
+        action = _action(state, request, observer.account, now)
+        current['hadar_signature_claim_at_ms'] = now
+        return action
+
+    action = store.mutate(claim)
+    owner.verify()
+    if observer.now() >= expires:
+        raise HadarDispatchError('HADAR_DURABLE_REQUEST_EXPIRED')
+    try:
+        signature = _signature(sign_l1_action(wallet, deepcopy(action), None,
+            request['nonce'], expires, True))
+    except Exception:
+        raise HadarDispatchError('HADAR_LOCAL_SIGNING_FAILED') from None
+    return dict(action=action, nonce=request['nonce'], expiresAfter=expires, signature=signature)
