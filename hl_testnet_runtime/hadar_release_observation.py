@@ -50,16 +50,17 @@ class AccountObserver:
         self.account, self.env, self.info, self.public = life.address(account), env, info, public
         self.now = clock
         self.wallet_from_key = wallet_from_key
+        self.protection_info = info
         self.retry_at = 0
         self.signer = ('API_WALLET_UNCHECKED', 0)
         self.lock = Lock()
 
-    def observe(self, symbols):
+    def observe(self, symbols, *, for_entry=True, entry_symbols=None):
         with self.lock:
             if self.now() < self.retry_at:
                 raise ReadWait('WAITING_FOR_HYPERLIQUID_RATE_LIMIT')
             try:
-                return self._observe(symbols)
+                return self._observe(symbols, for_entry=for_entry, entry_symbols=entry_symbols)
             except Exception as exc:
                 if getattr(exc, 'http_status', None) == 429:
                     self.retry_at = self.now() + 1000 * _retry_delay(getattr(exc, 'retry_after', None))
@@ -77,20 +78,29 @@ class AccountObserver:
             raw = {key: value for key, value in raw.items() if key != 'markPx'}
         return market.active_asset_data(raw, account=account, symbol=symbol, now_ms=now)
 
-    def _observe(self, symbols):
+    def _observe(self, symbols, *, for_entry, entry_symbols):
         account, at = self.account, self.now()
         if not set(symbols) <= set(SYMBOLS):
             raise ReadWait('HADAR_UNAPPROVED_ASSET')
-        mode = self.info.read('userAbstraction', user=account)
-        if mode not in ('disabled', 'unifiedAccount'):
+        info = self.info if for_entry else self.protection_info
+        mode = info.read('userAbstraction', user=account) if for_entry else None
+        if for_entry and mode not in ('disabled', 'unifiedAccount'):
             raise ReadWait('HADAR_COLLATERAL_MODE_UNVERIFIED')
-        perp = self.info.read('clearinghouseState', user=account)
-        totals = _perp(perp)
-        if mode == 'unifiedAccount':
-            _, unheld = checks.unified_usdc(self.info.read('spotClearinghouseState', user=account))
-        else:
-            unheld = checks.number(totals['withdrawable_usd'])
-        positions = {row['position']['coin']: row['position']['szi'] for row in perp['assetPositions']}
+        perp = info.read('clearinghouseState', user=account)
+        if for_entry:
+            totals = _perp(perp)
+            if mode == 'unifiedAccount':
+                _, unheld = checks.unified_usdc(info.read('spotClearinghouseState', user=account))
+            else:
+                unheld = checks.number(totals['withdrawable_usd'])
+        positions = {}
+        for row in perp['assetPositions']:
+            position = row['position']
+            coin = life.ident(position['coin'], r'[A-Za-z0-9:@._-]{1,64}')
+            if coin in positions:
+                raise ReadWait('HADAR_INCOMPLETE_POSITION_LIST')
+            life.number(position['szi'], signed=True)
+            positions[coin] = position['szi']
         orders = self.public.read('frontendOpenOrders', account)
         if not isinstance(orders, list) or len(orders) > 10000:
             raise ReadWait('HADAR_INCOMPLETE_OPEN_ORDER_LIST')
@@ -102,12 +112,16 @@ class AccountObserver:
             order_ids.add(oid)
             grouped[symbol].append(dict(oid=str(oid), cloid=None, status='OPEN', fills=[]))
 
-        market = MarketSnapshot(self.info.read('metaAndAssetCtxs'), observed_at_ms=at)
-        headroom = entry_action_headroom(account, self.info)
+        market = MarketSnapshot(info.read('metaAndAssetCtxs'), observed_at_ms=at)
+        headroom = entry_action_headroom(account, info) if for_entry else None
         result = dict(at=at, mode=mode, signer=self.signer[0], action_headroom=headroom,
-            positions=positions, open_orders=dict(grouped), meta=market.metadata, assets={})
+            positions=positions, open_orders=dict(grouped), raw_open_orders=orders,
+            meta=market.metadata, assets={})
         for symbol in sorted(set(symbols)):
-            active = self.info.read('activeAssetData', user=account, coin=symbol)
+            if not for_entry or entry_symbols is not None and symbol not in entry_symbols:
+                result['assets'][symbol] = dict(mark=market.mark(account=account, symbol=symbol, now_ms=self.now()))
+                continue
+            active = info.read('activeAssetData', user=account, coin=symbol)
             now = self.now()
             active = self.asset_observation(market, active, account, symbol, now)
             free, max_size = checks.capacity(active, account, symbol)
@@ -117,7 +131,7 @@ class AccountObserver:
             mark = market.mark(account=account, symbol=symbol, now_ms=now)
             result['assets'][symbol] = dict(available_usd=life.text(min(unheld, free)),
                 max_trade_size=life.text(max_size), leverage=leverage.get('value'), mark=mark)
-        if self.info.read('userAbstraction', user=account) != mode or not 0 <= self.now() - at <= 15_000:
+        if (for_entry and info.read('userAbstraction', user=account) != mode) or not 0 <= self.now() - at <= 15_000:
             raise ReadWait('WAITING_FOR_FRESH_ACCOUNT_OBSERVATION')
         return result
 
@@ -141,10 +155,11 @@ class AccountObserver:
     def context(self, state, sample):
         account, at = self.account, sample['at']
         sources = {cid: entry['source']['symbol'] for cid, entry in state['sources'].items()}
+        symbols = set(sources.values()) | {t['symbol'] for t in state['trades'].values()}
         snapshots = [dict(environment='mainnet', account=account, symbol=symbol, at_ms=at,
             history_complete=True, orders_complete=True, position_complete=True,
             position_quantity=sample['positions'].get(symbol, '0'),
-            orders=sample['open_orders'].get(symbol, [])) for symbol in sorted(set(sources.values()))]
+            orders=sample['open_orders'].get(symbol, [])) for symbol in sorted(symbols)]
         assets = sample['assets']
         return dict(basis_revision=state['revision'], inventory_accounts=[account],
             inventory_complete=True, inventory_at_ms=at, snapshots=snapshots, metadata=sample['meta'],
@@ -153,4 +168,5 @@ class AccountObserver:
                 action_headroom=sample['action_headroom'],
                 available_collateral_usd=assets[symbol]['available_usd'],
                 max_trade_size=assets[symbol]['max_trade_size'],
-                leverage=assets[symbol]['leverage']) for cid, symbol in sources.items() if symbol in assets})
+                leverage=assets[symbol]['leverage']) for cid, symbol in sources.items()
+                if symbol in assets and 'available_usd' in assets[symbol]})

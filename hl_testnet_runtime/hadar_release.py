@@ -1,26 +1,32 @@
-"""Authenticated source intake and a release rehearsal with dispatch disconnected."""
+"""Authenticated source intake and an explicitly gated Hadar execution release."""
 from copy import deepcopy
 import json
 import os
+import re
 import threading
 import time
 
 import approved_alert_contract as contract
 from . import checks, experimental_plan_intake as intake
 from .card_sync_evidence import PublicReader
-from .experimental_execution_runtime import IsolatedExecutionRuntime, _source_active
+from .experimental_execution_runtime import FINAL, IsolatedExecutionRuntime, _source_active
 from .experimental_plan_store import reduce_source
 from .experimental_runtime_owner import OwnerError, ProcessLease
 from .hadar_account_read import ADDRESS_ENV
 from .hadar_release_observation import AccountObserver, ReadWait, SYMBOLS
-from .hadar_release_state import DB_ENV, HadarJournal, HadarReadinessState
+from .hadar_release_state import DB_ENV, HadarJournal, HadarReadinessState, HadarTradingState
 from .hadar_signal_relay import SECRET_ENV, permitted
 from .request_budget import Budget
 from .two_account_execution import SERVICE as YOAV_SERVICE
 
 MODE = 'observe_v1'
+EXECUTION_MODE = 'execution_v1'
 FENCE_ENV = 'HADAR_SOURCE_NOT_BEFORE'
 ENTRY_ENV = 'HADAR_ENTRIES_ENABLED'
+EXECUTION_FENCE_ENV = 'HADAR_EXECUTION_NOT_BEFORE'
+COMMIT_ENV = 'HADAR_EXECUTION_APPROVED_COMMIT'
+PRICE_ARCHIVE_ENV = 'HADAR_PRICE_ARCHIVE_URL'
+HADAR_SERVICE = 'srv-dcbhkstg1s2s73d0u6mg'
 _status = 'HADAR_RELEASE_NOT_CONFIGURED'
 _service = None
 
@@ -82,7 +88,7 @@ class Service:
             if not_before != contract.iso_ms(state['not_before_ms']):
                 raise IntakeError('HADAR_SOURCE_FENCE_CHANGED')
             source, changed = reduce_source(state['sources'].get(cid), message,
-                now=now, not_before=not_before, domain='software')
+                now=now, not_before=not_before, domain=self.store.domain)
             if changed:
                 state['sources'][cid] = source
                 state['events'].append(dict(occurrence_id=cid, kind='SOURCE_' + message['kind'],
@@ -164,34 +170,68 @@ class Service:
         return decisions
 
 
+class ExecutionService(Service):
+    def __init__(self, store, observer, key, owner, budget, prices):
+        from .hadar_execution import HadarExecutionRuntime, HadarVenue
+        super().__init__(store, observer, key)
+        self.worker = HadarExecutionRuntime(HadarVenue(store, observer, owner, budget, prices))
+
+    def tick(self):
+        state = self.store.load()
+        waiting = any(source['entry_permission'] == 'WAITING' and cid not in state['trades']
+                      for cid, source in state['sources'].items())
+        if not waiting and not any(trade['phase'] not in FINAL for trade in state['trades'].values()):
+            return {}
+        result = self.worker.run_once(entries_enabled=self.worker.venue.entries_enabled())
+        self.entry_status = result['status']
+        return result
+
+
 def configuration(env):
-    if (env.get('HADAR_RELEASE_MODE') != MODE or env.get(ENTRY_ENV, 'false') != 'false'
-            or env.get('RENDER_SERVICE_ID') == YOAV_SERVICE
+    mode, entries = env.get('HADAR_RELEASE_MODE'), env.get(ENTRY_ENV, 'false')
+    if (env.get('RENDER_SERVICE_ID') == YOAV_SERVICE
             or any(name.startswith('HL_TESTNET_') and value for name, value in env.items())):
+        raise IntakeError('HADAR_READINESS_MODE_REQUIRED')
+    if mode == MODE and entries == 'false':
+        state_type, fence = HadarReadinessState, FENCE_ENV
+    elif mode == EXECUTION_MODE and entries in ('false', 'true'):
+        commit = env.get(COMMIT_ENV, '')
+        if (env.get('RENDER_SERVICE_ID') != HADAR_SERVICE or not re.fullmatch(r'[0-9a-f]{40}', commit)
+                or env.get('RENDER_GIT_COMMIT') != commit):
+            raise IntakeError('HADAR_EXACT_APPROVED_EXECUTION_COMMIT_REQUIRED')
+        state_type, fence = HadarTradingState, EXECUTION_FENCE_ENV
+    else:
         raise IntakeError('HADAR_READINESS_MODE_REQUIRED')
     try:
         journal = HadarJournal(env[DB_ENV])
-        return HadarReadinessState(journal, env[ADDRESS_ENV], contract.moment_ms(env[FENCE_ENV]))
+        return state_type(journal, env[ADDRESS_ENV], contract.moment_ms(env[fence]))
     except (ValueError, KeyError, TypeError):
         raise IntakeError('HADAR_READINESS_CONFIGURATION_REQUIRED') from None
 
 
-def _setup(env):
-    store = configuration(env)
+def _setup(env, *, store=None, owner=None, clock=None, price_evidence=None):
+    store = configuration(env) if store is None else store
     state = store.load()
     if not state.get('history'):
         raise IntakeError('HADAR_JOURNAL_REQUIRES_INITIALIZATION')
     budget = Budget(store.journal)
     observer = AccountObserver(store.account, env, checks.InfoReader(budget=budget),
-        PublicReader(budget=budget), lambda: time.time_ns() // 1_000_000)
+        PublicReader(budget=budget), clock or (lambda: time.time_ns() // 1_000_000))
+    if type(store) is HadarTradingState:
+        from .experimental_price_evidence import ArchivedPriceEvidence
+        from .experimental_source_archive import ReadOnlySourceArchive
+        if price_evidence is None:
+            price_evidence = ArchivedPriceEvidence(ReadOnlySourceArchive(env.get(PRICE_ARCHIVE_ENV)))
+        return ExecutionService(store, observer, env[SECRET_ENV], owner, budget, price_evidence)
     return Service(store, observer, env[SECRET_ENV])
 
 
 def _loop(env):
     global _status, _service
+    owner = None
     try:
-        service = _setup(env)
-        owner = ProcessLease.for_hadar(service.store.journal)
+        store = configuration(env)
+        owner = ProcessLease.for_hadar(store.journal)
         while True:
             try:
                 owner.acquire()
@@ -201,9 +241,12 @@ def _loop(env):
                     raise
                 _status = 'HADAR_WAITING_FOR_PREVIOUS_OWNER'
                 time.sleep(5)
+        service = _setup(env, store=store, owner=owner)
         _service = service
-        _status = 'HADAR_READ_ONLY_INTAKE_READY'
+        _status = 'HADAR_EXECUTION_INTAKE_READY' if type(service) is ExecutionService else 'HADAR_READ_ONLY_INTAKE_READY'
     except Exception:
+        if owner is not None:
+            owner.release()
         _status = 'HADAR_READINESS_STARTUP_UNAVAILABLE'
         return
     next_probe = 0
@@ -215,14 +258,16 @@ def _loop(env):
             _service = None
             _status = 'HADAR_OWNER_UNAVAILABLE'
             return
-        try:
-            if _service.observer.now() >= next_probe:
+        if _service.observer.now() >= next_probe:
+            try:
                 _service.probe()
                 next_probe = _service.observer.now() + 300_000
+            except (ValueError, RuntimeError):
+                next_probe = _service.observer.now() + 65_000
+        try:
             _service.tick()
         except (ValueError, RuntimeError):
-            if next_probe <= _service.observer.now():
-                next_probe = _service.observer.now() + 65_000
+            pass
         _service.wake.wait(5)
 
 
@@ -260,6 +305,9 @@ def application(environ, start_response):
         if _service is not None:
             value.update(signer=_service.signer_status, collateral=_service.collateral_status,
                          entry_review=_service.entry_status)
+            if type(_service) is ExecutionService:
+                value.update(mode='execution', protection_enabled=True,
+                             execution_enabled=_service.worker.venue.entries_enabled())
     else:
         status, value = serve(_service, environ)
     raw = json.dumps(value, separators=(',', ':'), allow_nan=False).encode()

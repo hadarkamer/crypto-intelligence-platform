@@ -1,5 +1,6 @@
 """Account-bound signing for the Hadar execution candidate."""
 from copy import deepcopy
+from uuid import uuid4
 
 import approved_alert_contract as contract
 from hyperliquid.utils.signing import sign_l1_action
@@ -51,7 +52,8 @@ def _action(state, request, account, now):
     return action
 
 
-def signed_payload(store, observer, request, owner, *, entries_enabled):
+def signed_payload(store, observer, request, owner, *, entries_enabled,
+                   claim_token=None, expected_revision=None):
     """Build one exact short-lived envelope from a committed attempt.
 
     The caller supplies the account observation and owns transport. A
@@ -61,7 +63,8 @@ def signed_payload(store, observer, request, owner, *, entries_enabled):
         raise HadarDispatchError('HADAR_ENTRIES_DISABLED')
     owner.verify()
     try:
-        status, wallet = linked_wallet(observer.env, observer.account, observer.info,
+        info = observer.info if request['proposal']['operation'] == 'ENTRY' else observer.protection_info
+        status, wallet = linked_wallet(observer.env, observer.account, info,
             wallet_from_key=observer.wallet_from_key)
     except Exception:
         raise HadarDispatchError('HADAR_SIGNER_LINK_UNAVAILABLE') from None
@@ -70,9 +73,13 @@ def signed_payload(store, observer, request, owner, *, entries_enabled):
     expires = request['nonce'] + 15_000
     if request['proposal']['operation'] == 'ENTRY':
         expires = min(expires, contract.moment_ms(request['proposal']['source_expires_at']))
+    token = claim_token or uuid4().hex
+    life.ident(token, r'[0-9a-f]{32}')
 
     def claim(state):
         now = observer.now()
+        if expected_revision is not None and state['revision'] != expected_revision:
+            raise HadarDispatchError('CONCURRENT_OBSERVATION_RELOAD_REQUIRED')
         current = state['requests'].get(request['request_id'])
         if (current != request or current['phase'] != 'OUTCOME_UNKNOWN'
                 or current.get('reply') is not None or current.get('observed_oid') is not None
@@ -82,6 +89,7 @@ def signed_payload(store, observer, request, owner, *, entries_enabled):
             raise HadarDispatchError('HADAR_DURABLE_REQUEST_EXPIRED')
         action = _action(state, request, observer.account, now)
         current['hadar_signature_claim_at_ms'] = now
+        current['hadar_signature_claim'] = token
         return action
 
     action = store.mutate(claim)

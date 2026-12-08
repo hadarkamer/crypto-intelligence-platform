@@ -1,0 +1,387 @@
+"""Production intake, wire transport and reconciliation against a simulated venue."""
+from copy import deepcopy
+from datetime import datetime, timezone
+from decimal import Decimal
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import approved_alert_contract as contract
+from approved_alert_fixtures import formula_alert
+from eth_account import Account
+from hyperliquid.utils.signing import recover_agent_or_user_from_l1_action
+
+from . import hadar_release as release
+from . import hadar_release_observation as observation
+from . import hadar_signal_relay as relay
+from .experimental_execution_runtime import _lane
+from .experimental_price_evidence import ArchivedPriceEvidence
+from .experimental_runtime_owner import OwnerError, ProcessLease
+from .experimental_source_archive import ReadOnlySourceArchive
+from .hadar_release_state import HadarTradingState
+from .request_budget import Budget, TICKETS
+from .test_hadar_release import ADDRESS, CI, DeliveryPostgresFixture, FENCE, KEY, RawVenue, SOURCE_TIME
+
+MOCK_KEY = 'ae' * 32
+
+
+class MockHyperliquid(RawVenue):
+    """Simulate the HTTP boundary, including an accepted write with no reply."""
+    def __init__(self):
+        super().__init__()
+        self.agent = Account.from_key(MOCK_KEY).address.lower()
+        self.book, self.fills, self.sent = {}, [], []
+        self.lose_reply = False
+        self.reject_next = False
+        self.repeat_fill_history = False
+        self.before_read = None
+        self.deltas = {}
+
+    def connection(self, host, timeout):
+        assert host == 'api.hyperliquid.xyz' and timeout == 4
+        response = {}
+
+        def send(method, path, body, headers):
+            assert method == 'POST' and headers['Content-Type'] == 'application/json'
+            payload = json.loads(body)
+            code, result = self.handle(path, payload)
+            raw = json.dumps(result).encode()
+            response['value'] = SimpleNamespace(status=code, read=lambda cap: raw[:cap],
+                getheader=lambda name: '1' if name == 'Retry-After' else None)
+
+        return SimpleNamespace(request=send, getresponse=lambda: response['value'], close=lambda: None)
+
+    def handle(self, path, payload):
+        if path == '/exchange':
+            return 200, self.exchange(payload)
+        assert path == '/info'
+        kind, user = payload['type'], payload.get('user')
+        if self.before_read:
+            self.before_read(kind)
+        if kind == self.rate_limit:
+            return 429, {'status': 'temporarily limited'}
+        if kind == 'orderStatus':
+            assert user == ADDRESS
+            lookup = payload['oid']
+            match = next((row for row in self.book.values()
+                          if lookup in (row['order']['oid'], row['order'].get('cloid'))), None)
+            return 200, {'status': 'unknownOid'} if match is None else {'status': 'order', 'order': match}
+        if kind == 'userFillsByTime':
+            assert user == ADDRESS and payload.get('aggregateByTime') is False
+            rows = [fill for fill in self.fills if payload['startTime'] <= fill['time'] <= payload['endTime']]
+            return 200, rows + rows if self.repeat_fill_history else rows
+        if kind == 'frontendOpenOrders':
+            assert user == ADDRESS
+            return 200, [row['order'] for row in self.book.values() if row['status'] == 'open']
+        if kind == 'clearinghouseState':
+            positions = dict(self.positions)
+            for fill in self.fills:
+                qty = Decimal(fill['sz']) * (1 if fill['side'] == 'B' else -1)
+                positions[fill['coin']] = str(Decimal(positions.get(fill['coin'], '0')) + qty)
+            for coin, qty in self.deltas.items():
+                positions[coin] = str(Decimal(positions.get(coin, '0')) + Decimal(qty))
+            original = super().read(kind, user=user)
+            original['assetPositions'] = [dict(position=dict(coin=coin, szi=qty)) for coin, qty in positions.items()]
+            return 200, original
+        return 200, super().read(kind, user=user, coin=payload.get('coin'))
+
+    def exchange(self, body):
+        action = body['action']
+        signer = recover_agent_or_user_from_l1_action(action, body['signature'], None,
+            body['nonce'], body['expiresAfter'], True).lower()
+        assert signer == self.agent and self.now() < body['expiresAfter']
+        self.now_ms += 2
+        self.sent.append(dict(action=deepcopy(action), at=self.now(), expires=body['expiresAfter']))
+        kind = action['type']
+        if self.reject_next:
+            self.reject_next = False
+            return dict(status='ok', response=dict(type='order', data=dict(statuses=[{'error': 'rejected'}])))
+        if kind == 'cancel':
+            self.close(action['cancels'][0]['o'])
+            return dict(status='ok', response=dict(type='cancel', data=dict(statuses=['success'])))
+        if kind == 'batchModify':
+            self.close(action['modifies'][0]['oid'])
+            wire = action['modifies'][0]['order']
+        else:
+            assert kind == 'order'
+            wire = action['orders'][0]
+        oid = len(self.book) + 100
+        self.add_order(oid, wire)
+        if self.lose_reply:
+            self.lose_reply = False
+            raise TimeoutError('MOCK_REPLY_LOST_AFTER_ACCEPTED')
+        return dict(status='ok', response=dict(type='order',
+                    data=dict(statuses=[dict(resting=dict(oid=oid))])))
+
+    def add_order(self, oid, wire):
+        trigger = wire['t'].get('trigger')
+        typ = 'Limit' if trigger is None else 'Stop Market' if trigger['tpsl'] == 'sl' else 'Take Profit Limit'
+        self.book[oid] = dict(status='open', statusTimestamp=self.now(),
+            order=dict(oid=oid, cloid=wire.get('c'), coin=observation.SYMBOLS[wire['a']],
+                side='B' if wire['b'] else 'A', limitPx=wire['p'], origSz=wire['s'], sz=wire['s'],
+                triggerPx=trigger['triggerPx'] if trigger else '0', isTrigger=trigger is not None,
+                reduceOnly=wire['r'], orderType=typ, timestamp=self.now(), isPositionTpsl=False))
+
+    def close(self, oid):
+        before = self.book[oid]
+        assert before['order']['cloid'] is not None
+        before.update(status='canceled', statusTimestamp=self.now())
+
+    def fill(self, oid, quantity):
+        self.now_ms += 2
+        envelope = self.book[oid]
+        row = envelope['order']
+        remaining = Decimal(row['sz']) - Decimal(quantity)
+        assert remaining >= 0
+        row['sz'] = str(remaining)
+        envelope.update(status='open' if remaining else 'filled', statusTimestamp=self.now())
+        self.fills.append(dict(coin=row['coin'], oid=oid, tid=len(self.fills)+1, sz=quantity,
+            px=row['limitPx'], side=row['side'], time=self.now(), fee='0.01', feeToken='USDC'))
+
+
+class ReleaseConfigTests(unittest.TestCase):
+    def test_exact_render_service_commit_and_separate_fence(self):
+        env = {'HADAR_RELEASE_MODE': release.EXECUTION_MODE, release.ENTRY_ENV: 'false',
+            'RENDER_SERVICE_ID': release.HADAR_SERVICE, 'RENDER_GIT_COMMIT': 'a' * 40,
+            release.COMMIT_ENV: 'b' * 40, release.EXECUTION_FENCE_ENV: contract.iso_ms(FENCE),
+            release.DB_ENV: 'postgresql://ci:ci@dpg-isolated-a/hl_hadar_sample',
+            release.ADDRESS_ENV: ADDRESS}
+        with self.assertRaisesRegex(release.IntakeError, 'EXACT_APPROVED_EXECUTION_COMMIT'):
+            release.configuration(env)
+        env[release.COMMIT_ENV] = env['RENDER_GIT_COMMIT']
+        candidate = release.configuration(env)
+        self.assertIs(type(candidate), HadarTradingState)
+        self.assertEqual(candidate.not_before_ms, FENCE)
+        self.assertNotEqual(candidate.schema, release.HadarReadinessState.schema)
+        env['RENDER_SERVICE_ID'] = release.YOAV_SERVICE
+        with self.assertRaises(release.IntakeError):
+            release.configuration(env)
+
+
+@unittest.skipUnless(CI, 'Requires disposable loopback PostgreSQL')
+class ProductionPathTests(DeliveryPostgresFixture):
+    def setUp(self):
+        super().setUp()
+        with self.journal._transaction() as conn:
+            conn.execute(f'DROP SCHEMA IF EXISTS {HadarTradingState.schema} CASCADE')
+        self.store = HadarTradingState.for_ci(self.journal, ADDRESS, FENCE)
+        self.store.initialize_readiness()
+        Budget(self.journal).initialize()
+        with self.journal._transaction() as conn:
+            conn.execute(f'DELETE FROM {TICKETS}')
+        self.venue = MockHyperliquid()
+        self.env = {release.SECRET_ENV: KEY, observation.KEY_ENV: MOCK_KEY, release.ENTRY_ENV: 'true'}
+        self.owner = ProcessLease.for_ci(self.journal)
+        self.assertTrue(self.owner.acquire())
+        self.addCleanup(lambda: self.owner.release())
+        fake = patch('http.client.HTTPSConnection', side_effect=self.venue.connection)
+        fake.start()
+        self.addCleanup(fake.stop)
+        self.service = self.open_execution()
+        self.http = relay.Relay(self.journal._connect, KEY, clock=self.venue.now, post=self.deliver)
+
+    def open_execution(self):
+        archive = ArchivedPriceEvidence(ReadOnlySourceArchive.for_ci(CI))
+        return release._setup(self.env, store=self.store, owner=self.owner,
+                              clock=self.venue.now, price_evidence=archive)
+
+    def settle(self, cycles=4):
+        return [self.service.tick() for _ in range(cycles)]
+
+    def publish_next(self, family='sol_sff1361', cycle='initial'):
+        msg = self.short(family, cycle)
+        self.publish(msg)
+        self.assertEqual(self.http.tick()['delivered'], 1)
+        return msg
+
+    def live_exits(self):
+        return {row['order']['orderType']: row['order'] for row in self.venue.book.values()
+                if row['status'] == 'open' and row['order']['reduceOnly']}
+
+    def test_lost_reply_duplicate_restart_and_two_partial_fills_resize_both_exits(self):
+        signal = self.publish_next()
+        cid = signal['occurrence_id']
+        self.venue.lose_reply = True
+        self.assertEqual(self.service.tick()['status'], 'OUTCOME_UNKNOWN_RECONCILIATION_REQUIRED')
+        self.assertEqual(len(self.venue.sent), 1)
+        with self.journal._transaction() as conn:
+            conn.execute('UPDATE hadar_alert_delivery.pending SET delivered_at=NULL WHERE occurrence_id=%s', (cid,))
+        original = self.store.load()['trades'][cid]['entry_request']
+        self.owner.release()
+        self.owner = ProcessLease.for_ci(self.journal)
+        self.assertTrue(self.owner.acquire())
+        self.store = HadarTradingState.for_ci(self.journal, ADDRESS, FENCE)
+        self.service = self.open_execution()
+        self.assertEqual(self.http.tick()['delivered'], 1)
+        self.assertEqual(sum(event.get('kind') == 'SOURCE_ALERT'
+            for event in self.store.load()['events']), 1)
+        self.venue.fill(100, '1')
+        self.venue.repeat_fill_history = True
+        results = self.settle(3)
+        self.assertEqual({row['sz'] for row in self.live_exits().values()}, {'1'})
+        self.assertEqual(len(self.live_exits()), 2, ([r.get('status') for r in results],
+            Budget(self.journal).capacity()['used_weight'], self.store.load()['events'][-4:]))
+        self.venue.fill(100, '1')
+        self.env[release.ENTRY_ENV] = 'false'
+        other = self.publish_next('xrp_liquidity_inverse', 'entry-halt')
+        self.settle(3)
+        self.assertEqual({row['sz'] for row in self.live_exits().values()}, {'2'})
+        self.assertEqual(len(self.live_exits()), 2)
+        saved = self.store.load()
+        self.assertNotIn(other['occurrence_id'], saved['trades'])
+        trade = saved['trades'][cid]
+        self.assertEqual(saved['requests'][original]['observed_oid'], '100')
+        self.assertEqual({f['order_id'] for f in trade['entry_fills'].values()}, {'100'})
+        self.assertEqual(set(trade['entry_fills']), {'hl:1', 'hl:2'})
+        self.assertEqual(trade['executed_quantities'], {'order_quantity': trade['quantity'],
+            'entry_filled': '2', 'position_open': '2', 'account_position_reconciled': True})
+        self.assertGreater(Decimal(trade['quantity']), Decimal('2'))
+        self.assertEqual(len(self.venue.sent), 5)
+        self.assertLess(self.venue.sent[0]['at'], contract.moment_ms(signal['expires_at']))
+        for leg in ('STOP', 'TAKE_PROFIT'):
+            oid = next(str(row['oid']) for row in self.live_exits().values()
+                       if row['orderType'] == ('Stop Market' if leg == 'STOP' else 'Take Profit Limit'))
+            self.assertEqual(trade['order_legs'][oid], leg)
+            self.assertEqual(trade['orders'][oid]['status'], 'OPEN')
+        print('HADAR_EXECUTION_WITNESS', json.dumps(dict(signal=cid, oid='100',
+            cloid=trade['orders']['100']['cloid'], fills=sorted(trade['entry_fills']),
+            protections={label: {'oid': row['oid'], 'quantity': row['sz']} for label,row in self.live_exits().items()})))
+
+    def test_manual_coin_and_changed_position_are_quarantined(self):
+        self.venue.add_order(98, dict(a=1, b=True, r=False, p='98', s='1', t={'limit': {'tif': 'Gtc'}}))
+        sol = self.publish_next()
+        xrp = self.publish_next('xrp_liquidity_inverse', 'independent')
+        self.assertEqual(self.service.tick()['operation'], 'ENTRY')
+        state = self.store.load()
+        self.assertNotIn(sol['occurrence_id'], state['trades'])
+        self.assertIn(xrp['occurrence_id'], state['trades'])
+        self.assertEqual(state['simulation_market_blocks'][_lane(ADDRESS, 'SOL')],
+                         'MANUAL_OR_UNATTRIBUTED_MARKET_ACTIVITY')
+        oid = next(oid for oid in self.venue.book if oid != 98)
+        self.venue.fill(oid, '1')
+        self.venue.deltas['XRP'] = '.25'
+        self.settle()
+        self.assertEqual(len(self.venue.sent), 1)
+        self.assertEqual(self.venue.book[98]['status'], 'open')
+        self.assertEqual(self.store.load()['simulation_market_blocks'][_lane(ADDRESS, 'XRP')],
+                         'MANUAL_OR_UNATTRIBUTED_MARKET_ACTIVITY')
+
+    def test_rate_limit_and_stale_data_cannot_refresh_the_entry_window(self):
+        signal = self.publish_next()
+        self.venue.rate_limit = 'frontendOpenOrders'
+        self.assertEqual(self.service.tick()['status'], 'WAITING_FOR_HYPERLIQUID_RATE_LIMIT')
+        self.venue.rate_limit = None
+        self.venue.now_ms = contract.moment_ms(signal['expires_at']) - 1000
+        self.venue.before_read = lambda kind: setattr(self.venue, 'now_ms', self.venue.now_ms+16000)
+        self.service.tick()
+        self.venue.before_read = None
+        self.service.tick()
+        self.assertFalse(self.venue.sent)
+        cid = signal['occurrence_id']
+        source = self.store.load()['sources'].get(cid)
+        if source is None:
+            source = self.store.archive_record(cid)['source']
+        self.assertEqual(source['entry_result']['reason'], 'ENTRY_WINDOW_EXPIRED')
+
+    def test_second_owner_and_wrong_account_cannot_dispatch(self):
+        signal = self.publish_next()
+        contender = ProcessLease.for_ci(self.journal)
+        self.addCleanup(contender.release)
+        with self.assertRaises(OwnerError):
+            contender.acquire()
+        self.venue.link = '0x' + '42' * 20
+        self.assertEqual(self.service.tick()['status'], 'CANCELED_BEFORE_TRANSPORT')
+        state = self.store.load()
+        self.assertEqual(state['entry_blocked'][signal['occurrence_id']], 'API_WALLET_ACCOUNT_MISMATCH')
+        self.assertFalse(self.venue.sent)
+
+    def test_rejected_stop_uses_public_no_order_proof_before_recovery(self):
+        signal = self.publish_next()
+        self.assertEqual(self.service.tick()['operation'], 'ENTRY')
+        self.venue.fill(100, '2')
+        self.venue.reject_next = True
+        self.assertEqual(self.service.tick()['operation'], 'CREATE_EXIT')
+        self.assertFalse(self.live_exits())
+        self.settle(3)
+        self.assertEqual({k:row['sz'] for k,row in self.live_exits().items()},
+                         {'Stop Market': '2', 'Take Profit Limit': '2'})
+        state = self.store.load()
+        rejected = [r for r in state['requests'].values() if r.get('terminal_state') == 'REJECTED_NO_ORDER']
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0]['proposal']['card_id'], signal['occurrence_id'])
+        self.assertEqual(len(self.venue.sent), 4)
+
+    def test_simultaneous_xrp_uses_existing_priority_and_one_entry(self):
+        first = formula_alert('r2732', approved_ms=SOURCE_TIME + 60_000)
+        self.publish(first)
+        self.assertEqual(self.http.tick()['delivered'], 1)
+        second = self.publish_next('xrp_liquidity_inverse', 'two')
+        winner = min((first, second), key=lambda msg: (msg['source_at'], msg['occurrence_id']))
+        self.settle(2)
+        state = self.store.load()
+        self.assertEqual(set(state['trades']), {winner['occurrence_id']})
+        self.assertEqual(len(self.venue.sent), 1)
+        trade = state['trades'][winner['occurrence_id']]
+        price_risk = Decimal(trade['quantity'])*abs(
+            Decimal(trade['prices']['stop']) - Decimal(trade['prices']['entry']))
+        self.assertLessEqual(price_risk, Decimal(5))
+        self.assertEqual(Decimal(trade['quantity']) % Decimal('.01'), 0)
+        self.assertEqual(trade['simulation_risk']['balance_usd'], '100')
+
+    def test_account_collateral_blocks_before_reserving_an_order(self):
+        signal = self.publish_next()
+        self.venue.margin = '.01'
+        self.service.tick()
+        state = self.store.load()
+        self.assertEqual(state['entry_blocked'][signal['occurrence_id']], 'INSUFFICIENT_AVAILABLE_COLLATERAL')
+        self.assertFalse(state['requests'])
+        self.assertFalse(self.venue.sent)
+
+    def test_reconciliation_commits_before_independent_new_entry_reads(self):
+        signal = self.publish_next()
+        self.venue.lose_reply = True
+        self.assertEqual(self.service.tick()['status'], 'OUTCOME_UNKNOWN_RECONCILIATION_REQUIRED')
+        peer = self.publish_next('xrp_liquidity_inverse', 'peer-after-timeout')
+        self.assertEqual(self.service.tick()['status'], 'OBSERVED_NO_ACTION')
+        state = self.store.load()
+        own = state['requests'][state['trades'][signal['occurrence_id']]['entry_request']]
+        self.assertEqual(own['observed_oid'], '100')
+        self.assertNotIn(peer['occurrence_id'], state['trades'])
+        result = self.service.tick()
+        self.assertEqual(result.get('operation'), 'ENTRY', (result, Budget(self.journal).capacity()))
+        self.assertEqual(len(self.venue.sent), 2)
+
+    def test_r2732_profit_lock_uses_closed_producer_candle(self):
+        signal = formula_alert('r2732', approved_ms=SOURCE_TIME + 60_000)
+        self.venue.margin = '200'
+        self.publish(signal)
+        self.assertEqual(self.http.tick()['delivered'], 1)
+        result = self.service.tick()
+        self.assertEqual(result.get('operation'), 'ENTRY', (result, self.store.load().get('entry_blocked')))
+        self.venue.fill(100, '2')
+        self.settle(3)
+        trade = self.store.load()['trades'][signal['occurrence_id']]
+        self.assertEqual(self.live_exits()['Stop Market']['limitPx'], trade['prices']['stop'])
+        opened = contract.moment_ms(signal['source_at'])
+        def time(ms):
+            return datetime.fromtimestamp(ms / 1000, timezone.utc)
+        migration = Path(__file__).resolve().parents[1] / 'migrations' / '044_continuous_price_archive.sql'
+        with self.journal._connect(autocommit=True) as conn:
+            conn.execute('DROP TABLE IF EXISTS public.research_price_archive_bars CASCADE')
+            conn.execute(migration.read_text())
+            # The production archive has the later Hyperliquid route expansion.
+            conn.execute('''ALTER TABLE public.research_price_archive_bars
+                DROP CONSTRAINT IF EXISTS research_price_archive_bars_route_check,
+                DROP CONSTRAINT IF EXISTS research_price_archive_bars_check''')
+            conn.execute('''INSERT INTO public.research_price_archive_bars
+                (route,symbol,open_time_utc,close_time_utc,open,high,low,close,volume,created_at_utc)
+                VALUES ('HYPERLIQUID_PERP_TRADE_1M','XRP',%s,%s,100,100,98.5,98.8,NULL,%s)''',
+                (time(opened), time(opened+59_999), time(opened+60_000)))
+        self.venue.now_ms = opened + 61_000
+        self.venue.mark = '98.8'
+        self.assertEqual(self.service.tick()['operation'], 'AMEND_EXIT')
+        self.assertEqual(Decimal(self.live_exits()['Stop Market']['limitPx']),
+                         Decimal(signal['policy']['locked_stop']))
+        self.assertEqual(self.live_exits()['Stop Market']['sz'], '2')

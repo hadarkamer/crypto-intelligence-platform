@@ -134,7 +134,7 @@ class ConfigurationTests(unittest.TestCase):
 
 
 @unittest.skipUnless(CI, 'Requires disposable loopback PostgreSQL')
-class ReadinessPostgresTests(unittest.TestCase):
+class DeliveryPostgresFixture(unittest.TestCase):
     def setUp(self):
         for target in ('http.client.HTTPSConnection', 'socket.create_connection',
                        'hyperliquid_testnet_executor._wallet', 'hyperliquid_testnet_executor._signed_body'):
@@ -214,6 +214,8 @@ class ReadinessPostgresTests(unittest.TestCase):
         venue.t = self.venue.now()
         return venue
 
+
+class ReadinessPostgresTests(DeliveryPostgresFixture):
     def test_queue_compaction_outage_restart_and_shadow_end_to_end(self):
         sol = self.short()
         self.publish(sol)

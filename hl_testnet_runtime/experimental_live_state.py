@@ -50,6 +50,9 @@ class TestnetExecutionState(HistoryMixin):
     it never reopens or translates a software-domain state.
     """
     domain = 'mainnet'
+    schema = PG_SCHEMA
+    lock = LOCK
+    _checked = staticmethod(checked)
 
     def __init__(self, journal):
         if (type(journal) is not PostgresJournal or journal._ci is not False
