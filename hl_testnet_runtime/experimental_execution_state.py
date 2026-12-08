@@ -138,6 +138,8 @@ class PostgresExecutionState(HistoryMixin):
             self.schema = 'hl_sim_account_' + self.account[2:]
             self.lock = int(life.digest(['isolated_account', self.account])[:15], 16)
 
+    _checked = staticmethod(checked)
+
     def initialize_account(self, *, recipient, roster, not_before_ms):
         from .experimental_account_simulation import account_policy
         if self.account is None:
@@ -166,7 +168,7 @@ class PostgresExecutionState(HistoryMixin):
             if row is None:
                 conn.execute(f'INSERT INTO {self.schema}.state VALUES(true,%s::jsonb,%s)', (encode(value), life.digest(value)))
             else:
-                actual = checked(*row)
+                actual = self._checked(*row)
                 if actual['routes'] != value['routes'] or actual['not_before_ms'] != value['not_before_ms'] or (
                         actual.get('account_policy') != value.get('account_policy')):
                     raise StateError('ISOLATED_ROUTE_OR_ACTIVATION_CHANGED')
@@ -176,7 +178,7 @@ class PostgresExecutionState(HistoryMixin):
             row = conn.execute(f'SELECT value,checksum FROM {self.schema}.state WHERE singleton').fetchone()
             if row is None:
                 raise StateError('EXPLICIT_ISOLATED_INITIALIZATION_REQUIRED')
-            return checked(*row)
+            return self._checked(*row)
 
     def mutate(self, transition):
         with self.journal._transaction() as conn:
@@ -184,7 +186,7 @@ class PostgresExecutionState(HistoryMixin):
             row = conn.execute(f'SELECT value,checksum FROM {self.schema}.state WHERE singleton FOR UPDATE').fetchone()
             if row is None:
                 raise StateError('EXPLICIT_ISOLATED_INITIALIZATION_REQUIRED')
-            value = checked(*row)
+            value = self._checked(*row)
             immutable = {key: deepcopy(value[key]) for key in
                          ('version', 'domain', 'routes', 'not_before_ms', 'revision', 'account_policy')
                          if key in value}

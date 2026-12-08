@@ -166,8 +166,12 @@ class _Permit:
 
 class IsolatedExecutionRuntime:
     def __init__(self, store, venue, *, mode=None):
-        if mode != MODE or type(store) not in (ExecutionState, PostgresExecutionState):
+        if mode != MODE:
             raise RuntimeError('EXPLICIT_ISOLATED_WORKER_REQUIRED')
+        if type(store) not in (ExecutionState, PostgresExecutionState):
+            from .hadar_release_state import HadarReadinessState
+            if type(store) is not HadarReadinessState or store.journal._ci is not True:
+                raise RuntimeError('EXPLICIT_ISOLATED_WORKER_REQUIRED')
         if (getattr(venue, 'domain', None) != 'software'
                 or getattr(venue, 'software_only', None) is not True
                 or isinstance(venue, wire.TestnetVenue)):
