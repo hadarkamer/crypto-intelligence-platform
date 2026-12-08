@@ -125,11 +125,14 @@ def collateral_reason(context, account_evidence, symbol, *, quantity, entry, mar
     try:
         free = life.number(account_evidence['available_collateral_usd'])
         leverage = account_evidence['leverage']
+        limit = life.number(account_evidence['max_trade_size']) if 'max_trade_size' in account_evidence else None
         asset = next(item for item in context['metadata']['universe'] if item['name'] == symbol)
         if type(leverage) is not int or not 1 <= leverage <= asset['maxLeverage']:
             raise ValueError()
     except (ValueError, KeyError, TypeError, StopIteration):
         return 'ACCOUNT_COLLATERAL_UNVERIFIED'
+    if limit is not None and quantity > limit:
+        return 'ABOVE_VENUE_MAXIMUM_SIZE'
     with localcontext() as ctx:
         ctx.prec = 60
         if quantity * max(entry, mark) > free * leverage:

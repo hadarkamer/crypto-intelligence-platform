@@ -43,6 +43,15 @@ class ProcessLease:
         self._initialize(journal)
         return self
 
+    @classmethod
+    def for_hadar(cls, journal):
+        from .hadar_release_state import HadarJournal
+        if type(journal) is not HadarJournal:
+            raise OwnerError('DEDICATED_HADAR_OWNER_JOURNAL_REQUIRED')
+        self = cls.__new__(cls)
+        self._initialize(journal)
+        return self
+
     def _initialize(self, journal):
         self.journal = journal
         self._pid = os.getpid()

@@ -23,7 +23,7 @@ MAX_BATCH_BYTES = 2*1024*1024
 MAX_RECORD_BYTES = 16*1024*1024
 FINAL = frozenset(('CLOSED', 'CANCELED_WITHOUT_FILL', 'MANUALLY_CLOSED'))
 TERMINAL = frozenset(('FILLED', 'CANCELED', 'REJECTED'))
-EXTRAS = ('formula_states', 'source_condition_errors', 'entry_blocked', 'entry_decisions')
+EXTRAS = ('formula_states', 'source_condition_errors', 'entry_blocked', 'entry_decisions', 'readiness_decisions')
 
 
 def maintenance_readiness(store, failure):
@@ -297,7 +297,7 @@ class HistoryMixin:
             from .experimental_live_state import checked, PG_SCHEMA
         else:
             PG_SCHEMA = self.schema
-            checked = software_checked
+            checked = self._checked
         from .postgres_journal import JournalError
         # Keep the journal's identity and redacted failure policy, but configure
         # the transaction before its first SELECT establishes a snapshot.
@@ -341,7 +341,7 @@ class HistoryMixin:
             from .experimental_live_state import checked, PG_SCHEMA, LOCK
         else:
             PG_SCHEMA = self.schema
-            checked, LOCK = software_checked, self.lock
+            checked, LOCK = self._checked, self.lock
         with self.journal._transaction() as conn:
             conn.execute('SELECT pg_advisory_xact_lock(%s)', (LOCK,))
             if self.domain == 'mainnet': self._ready(conn)
@@ -371,7 +371,7 @@ class HistoryMixin:
             save()
         return True
 
-    def mutate_sources(self, transition, occurrence_ids):
+    def mutate_sources(self, transition, occurrence_ids, *, skip_unchanged=False):
         """Atomic receive against hot records or indexed cold tombstones."""
         ids = _ids(occurrence_ids)
         if not self.load().get('history'):
@@ -383,6 +383,7 @@ class HistoryMixin:
                 return transition(value)
             return self.mutate(unmigrated)
         with self._history_transaction() as (db, state, save):
+            original = life.digest(state) if skip_unchanged else None
             archived = {}
             if state.get('history'):
                 for cid in ids:
@@ -405,7 +406,8 @@ class HistoryMixin:
                     raise _error('ARCHIVED_DUPLICATE_CANNOT_CREATE_EVENT')
                 state['events'] = [e for e in state['events'] if e.get('occurrence_id') != cid]
                 for key in EXTRAS: state.get(key, {}).pop(cid, None)
-            save()
+            if original is None or life.digest(state) != original:
+                save()
         return deepcopy(result)
 
     def compact_history(self, *, now_ms, batch_size=MAX_BATCH, scan_limit=MAX_SCAN, force=False):
