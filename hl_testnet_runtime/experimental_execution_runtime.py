@@ -15,6 +15,7 @@ from decimal import Decimal, ROUND_DOWN, localcontext
 import approved_alert_contract as contract
 from . import card_lifecycle as life, price_precision, request_budget
 from . import experimental_external_activity as external
+from . import experimental_account_simulation as accounts
 from . import filled_quantity_dispatch as wire, r2732_entry, r2732_conditional_stop
 from . import maxpain_execution, experimental_allocations, two_account_execution as roles
 from .experimental_plan_store import reduce_source, retire_suspended_entry, moment
@@ -148,11 +149,14 @@ def _range(value, msg, now, *, account=None):
 
 class _Permit:
     """One-second local permit; weight was committed in the aggregate ledger."""
-    def __init__(self, clock, at_ms):
+    def __init__(self, clock, at_ms, *, deadline_ms=None):
         self.clock, self.at_ms, self.used = clock, at_ms, False
+        self.deadline_ms = deadline_ms
 
     def validate(self):
-        if self.used or not 0 <= self.clock()-self.at_ms <= request_budget.PERMIT_MS:
+        now = self.clock()
+        if (self.used or not 0 <= now - self.at_ms <= request_budget.PERMIT_MS
+                or self.deadline_ms is not None and now >= self.deadline_ms):
             raise request_budget.BudgetError('TESTNET_REQUEST_BUDGET_PERMIT_EXPIRED')
 
     def check(self):
@@ -235,7 +239,7 @@ class IsolatedExecutionRuntime:
             return dict(recorded=len(values),receipts=receipts,**status)
         return self.store.mutate_sources(transition, [m['occurrence_id'] for m in values])
 
-    def _snapshot(self, state, snapshot, now):
+    def _snapshot(self, state, snapshot, now, *, orders_only=False):
         required = {'environment','account','symbol','at_ms','history_complete','orders_complete',
                     'position_complete','position_quantity','orders'}
         if (not isinstance(snapshot, dict) or set(snapshot) != required or snapshot['environment'] != 'mainnet'
@@ -320,6 +324,12 @@ class IsolatedExecutionRuntime:
                 observed = next((o for o in snapshot['orders'] if o['oid'] == oid), None)
                 if observed and observed['status'] in TERMINAL and snapshot['at_ms'] >= request['attempt_at_ms']:
                     request['phase'], request['observed_oid'] = 'OBSERVED', oid
+        if orders_only:
+            if not accounts.scoped(state):
+                raise RuntimeError('ISOLATED_OWNED_ORDERS_VIEW_REQUIRED')
+            # Exact CLOID/OID evidence can settle a known attempt even when
+            # manual activity prevents trusting this market's net position.
+            return
         expected_position = sum((_remaining(t)*(1 if t['side'] == 'LONG' else -1)
             for t in state['trades'].values() if t['account'] == snapshot['account'] and t['symbol'] == snapshot['symbol']
             and t['phase']!='MANUALLY_CLOSED'), Decimal(0))
@@ -346,12 +356,28 @@ class IsolatedExecutionRuntime:
                 filled_quantity=life.text(sum((_number(f['quantity']) for f in o['fills']),Decimal(0))),
                 reduce_only=o['wire_order']['r'],side='BUY' if o['wire_order']['b'] else 'SELL'))
             fills += [{**f,'order_id':o['oid']} for f in o['fills']]
-        role = next(r for r,a in state['routes'].items() if a == snapshot['account'])
-        assessment = experimental_allocations.assess(bindings, dict(environment='mainnet',account=snapshot['account'],
-            account_role=role,symbol=snapshot['symbol'],at_ms=snapshot['at_ms'],history_complete=True,
-            orders_complete=True,position_complete=True,position_quantity=snapshot['position_quantity'],orders=rows,fills=fills), now_ms=now)
-        if assessment['status'] != 'RECONCILED':
-            raise RuntimeError('ALLOCATION_RECONCILIATION_FAILED')
+        role = next(r for r, a in state['routes'].items() if a == snapshot['account'])
+        scoped = accounts.scoped(state)
+        for direction in sorted({binding['account_role'] for binding in bindings} if scoped else {role}):
+            group, group_rows, group_fills = bindings, rows, fills
+            position = snapshot['position_quantity']
+            if scoped:
+                # The net position was checked once against all bot fills.
+                # Archived/closed opposite-side orders retain their own direction.
+                group = [binding for binding in bindings if binding['account_role'] == direction]
+                order_ids = {order['order_id'] for binding in group for order in binding['orders']}
+                group_rows = [row for row in rows if row['order_id'] in order_ids]
+                group_fills = [fill for fill in fills if fill['order_id'] in order_ids]
+                amount = sum((_remaining(state['trades'][binding['occurrence_id']])
+                              for binding in group), Decimal(0))
+                position = life.text(amount if direction == 'long_account' else -amount)
+            assessment = experimental_allocations.assess(group, dict(environment='mainnet',
+                account=snapshot['account'], account_role=direction, symbol=snapshot['symbol'],
+                at_ms=snapshot['at_ms'], history_complete=True, orders_complete=True,
+                position_complete=True, position_quantity=position, orders=group_rows,
+                fills=group_fills), now_ms=now)
+            if assessment['status'] != 'RECONCILED':
+                raise RuntimeError('ALLOCATION_RECONCILIATION_FAILED')
 
     def _proposal(self, state, trade, leg, action, quantity, now, *, operation):
         proposal = dict(version=VERSION,card_id=trade['cid'],account=trade['account'],role=trade['role'],symbol=trade['symbol'],
@@ -374,7 +400,10 @@ class IsolatedExecutionRuntime:
         # prefix also preserves the final-entry replay which removes one
         # not-yet-sent request before reconstructing its exact proposal.
         serial = state.get('archived_request_count', 0) + len(state['requests'])
-        c = '0x'+life.digest([VERSION,trade['cid'],leg,serial,price,quantity])[:32]
+        identity = [VERSION, trade['cid'], leg, serial, price, quantity]
+        if accounts.scoped(state):
+            identity.append(trade['account'])
+        c = '0x' + life.digest(identity)[:32]
         order = dict(a=index,b=trade['side']=='LONG' if leg=='ENTRY' else trade['side']=='SHORT',p=price,s=quantity,
             r=leg!='ENTRY',t=dict(limit=dict(tif='Ioc' if hype_watch.is_hype(trade['source']) else
                 'Gtc' if contract.is_approved(trade['source']) or trade['source']['family'] in ('maxpain','sol_g65') else 'Ioc'))
@@ -417,6 +446,8 @@ class IsolatedExecutionRuntime:
         # new shared entries remain disabled. Keep unrelated verified trades
         # moving when one owner's independently executable exits are unsafe.
         for trade in sorted(state['trades'].values(), key=lambda t: t['cid']):
+            if accounts.scoped(state) and _lane(trade['account'], trade['symbol']) in state.get('simulation_market_blocks', {}):
+                continue
             own = {**state, 'trades': {trade['cid']: trade}}
             proposal = self._maintain_candidate(own, context, now)
             if proposal is None:
@@ -642,6 +673,15 @@ class IsolatedExecutionRuntime:
                     or condition['status'] in ('PRICE_GAP','AMBIGUOUS','EXIT_RECONCILIATION_REQUIRED')):
                 return None
         role = 'long_account' if msg['side']=='LONG' else 'short_account'; account=state['routes'][role]
+        scoped = accounts.scoped(state)
+        if scoped and not accounts.allows(state, msg):
+            state.setdefault('entry_blocked', {})[cid] = 'FORMULA_NOT_ALLOWED_FOR_ACCOUNT'
+            return None
+        if scoped:
+            reason = state.get('simulation_market_blocks', {}).get(_lane(account, msg['symbol']))
+            if reason:
+                state.setdefault('entry_blocked', {})[cid] = reason
+                return None
         release_reason = external.entry_reason(state, account, msg)
         if release_reason:
             state.setdefault('entry_blocked', {})[cid] = release_reason
@@ -661,7 +701,10 @@ class IsolatedExecutionRuntime:
         approved = contract.is_approved(msg)
         entry_risk = None
         risk_budget = budget()
-        if approved and state.get('domain') == 'mainnet':
+        if scoped:
+            entry_risk = accounts.risk_snapshot(state, msg)
+            risk_budget = _number(entry_risk['planned_usd'])
+        elif approved and state.get('domain') == 'mainnet':
             from . import formula_accounting as accounting
             if risk_snapshot is not None:
                 accounting.require_live_allocation(msg['rule_id'], allocation=state.get(
@@ -724,6 +767,9 @@ class IsolatedExecutionRuntime:
             step=Decimal(1).scaleb(-decimals)
             quantity=life.text((budget()/abs(entry-stop)/step).to_integral_value(rounding=ROUND_DOWN)*step)
         if Decimal(quantity) <= 0:
+            if scoped:
+                state.setdefault('entry_blocked', {})[cid] = 'BELOW_VENUE_MINIMUM_NOTIONAL'
+                return None
             raise RuntimeError('OUTSIDE_LAB_SIZE_BOUNDS')
         if _number(quantity)*abs(entry-stop)>risk_budget:
             raise RuntimeError('CURRENT_RISK_BUDGET_EXCEEDED')
@@ -737,9 +783,13 @@ class IsolatedExecutionRuntime:
                 or account_check['action_headroom']<roles.ENTRY_ACTION_HEADROOM):
             raise RuntimeError('FRESH_EXACT_ENTRY_ACCOUNT_REQUIRED')
         life.address(account_check.get('agent'))
-        # Size comes only from the alert's entry/stop distance and the existing
-        # risk policy. The exchange checks margin when it accepts the order;
-        # no second buying-power/leverage model is required to send it.
+        if scoped:
+            reason = accounts.collateral_reason(context, account_check, msg['symbol'],
+                quantity=_number(quantity), entry=entry, mark=mark)
+            if reason:
+                state.setdefault('entry_blocked', {})[cid] = reason
+                return None
+            state.get('entry_blocked', {}).pop(cid, None)
         if not Decimal(10)<=_number(quantity)*entry<=Decimal(5000):
             raise RuntimeError('OUTSIDE_LAB_SIZE_BOUNDS')
         if _number(quantity)*mark>Decimal(5000):
@@ -757,7 +807,9 @@ class IsolatedExecutionRuntime:
                     original_entry_deadline_ms=contract.immediate_entry_deadline(msg),
                     holding_clock='FIRST_ACTUAL_ENTRY_FILL',
                     holding_time_limit_ms=contract.position_holding_limit_ms(msg))
-        if entry_risk is not None:
+        if scoped:
+            trade['simulation_risk'] = entry_risk
+        elif entry_risk is not None:
             trade['entry_risk'] = entry_risk
         if doge.is_doge(msg):
             doge.partial_price(msg, decimals)
@@ -842,11 +894,30 @@ class IsolatedExecutionRuntime:
         self._retire_suspended_sources(state, now)
         for cid in state['sources']:
             self._retire_hype_capacity(state, cid, now)
-        if (context.get('inventory_complete') is not True or context.get('inventory_accounts')!=sorted(state['routes'].values())
-                or type(context.get('inventory_at_ms')) is not int or not 0<=now-context['inventory_at_ms']<=15000):
-            raise RuntimeError('COMPLETE_FRESH_TWO_ACCOUNT_INVENTORY_REQUIRED')
-        for snapshot in context['snapshots']:
-            self._snapshot(state,snapshot,now)
+        if accounts.scoped(state):
+            for cid, item in state['sources'].items():
+                message = item['source']
+                if (item['entry_permission'] == 'WAITING' and cid not in state['trades']
+                        and contract.is_approved(message)
+                        and now >= contract.moment_ms(message['expires_at'])):
+                    item.update(entry_permission='RETIRED', terminal_reason='ENTRY_WINDOW_EXPIRED',
+                                revision=item['revision'] + 1, updated_at=contract.iso_ms(now))
+                    state['events'].append(dict(kind='ENTRY_WINDOW_EXPIRED', at_ms=now,
+                                                occurrence_id=cid))
+            state['simulation_market_blocks'] = {}
+            for snapshot in accounts.inventory(state, context, now):
+                view, reason = accounts.market_view(state, snapshot)
+                if reason:
+                    lane = _lane(snapshot['account'], snapshot['symbol'])
+                    state['simulation_market_blocks'][lane] = reason
+                if view is not None:
+                    self._snapshot(state, view, now, orders_only=reason is not None)
+        else:
+            if (context.get('inventory_complete') is not True or context.get('inventory_accounts')!=sorted(state['routes'].values())
+                    or type(context.get('inventory_at_ms')) is not int or not 0<=now-context['inventory_at_ms']<=15000):
+                raise RuntimeError('COMPLETE_FRESH_TWO_ACCOUNT_INVENTORY_REQUIRED')
+            for snapshot in context['snapshots']:
+                self._snapshot(state, snapshot, now)
         needed={_lane(t['account'],t['symbol']) for t in state['trades'].values() if t['phase'] not in FINAL}
         observed={_lane(s['account'],s['symbol']) for s in context['snapshots']}
         if not needed<=observed:
@@ -872,33 +943,65 @@ class IsolatedExecutionRuntime:
         """One observed cycle; entry halt never disables existing protection."""
         history_ok=self._compact_history()
         before=self.store.load()
-        context=self.venue.collect(deepcopy(before))
-        context=self.store.strip_archived_orders(context)
+        scoped = accounts.scoped(before)
+        try:
+            context = self._collect(before)
+        except accounts.ObservationUnavailable:
+            if not scoped:
+                raise
+            return dict(status='WAITING_FOR_FRESH_ACCOUNT_OBSERVATION', **readiness())
         now=self.venue.now(); life.moment(now)
         def transition(state):
             proposal=self._cycle_proposal(state,context,now,entries_enabled=entries_enabled and history_ok)
             return self._reserve(state,proposal,now) if proposal else None
-        request=self.store.mutate(transition)
+        try:
+            request = self.store.mutate(transition)
+        except accounts.ObservationUnavailable:
+            if not scoped:
+                raise
+            return dict(status='WAITING_FOR_FRESH_ACCOUNT_OBSERVATION', **readiness())
         if request is None:
             return dict(status='OBSERVED_NO_ACTION',**readiness())
         # Final local source check after commit; canceled or stale entries are
         # definitely unsent, with their tombstone retained across restart.
+        scoped_entry = scoped and request['proposal']['operation'] == 'ENTRY'
+        final_context = None
+        if scoped_entry:
+            try:
+                final_context = self._collect(self.store.load())
+            except accounts.ObservationUnavailable:
+                pass
         def final_check(state):
             current=state['requests'][request['request_id']]
             if current!=request:raise RuntimeError('EXACT_DURABLE_ATTEMPT_REQUIRED')
             if 'operational_retirement' in current:raise RuntimeError('OPERATIONALLY_RETIRED_REQUEST_NO_SEND')
-            if (request['proposal']['operation']=='ENTRY' and not _source_active(state['sources'][request['proposal']['card_id']],self.venue.now())):
+            if scoped_entry:
+                reason = self._scoped_entry_block(state, current, final_context)
+                if reason:
+                    self._abort_scoped_entry(state, current, reason)
+                    return False
+            elif (request['proposal']['operation'] == 'ENTRY'
+                    and not _source_active(state['sources'][request['proposal']['card_id']], self.venue.now())):
                 current['phase']='ABORTED_UNSENT'
                 state['trades'][request['proposal']['card_id']]['phase']='CANCELED_WITHOUT_FILL'
                 return False
             return True
         if not self.store.mutate(final_check):
             return dict(status='CANCELED_BEFORE_TRANSPORT',**readiness())
-        admission=wire.TransportAdmission(request['proposal'],_Permit(self.venue.now,now))
+        deadline = contract.moment_ms(request['proposal']['source_expires_at']) if scoped_entry else None
+        admission=wire.TransportAdmission(request['proposal'], _Permit(self.venue.now, now, deadline_ms=deadline))
         admission.bind(request)
         try:
             reply=wire.send_admitted(self.venue,request,admission)
-        except Exception:
+        except Exception as exc:
+            if scoped_entry and isinstance(exc, wire.DefinitelyUnsent) and exc.matches(request):
+                def abort(state):
+                    current = state['requests'][request['request_id']]
+                    if current != request:
+                        raise RuntimeError('EXACT_DURABLE_ATTEMPT_REQUIRED')
+                    self._abort_scoped_entry(state, current, exc.reason)
+                self.store.mutate(abort)
+                return dict(status='CANCELED_BEFORE_TRANSPORT', **readiness())
             # Uncertain outcome, including lost reply: preserve committed request.
             return dict(status='OUTCOME_UNKNOWN_RECONCILIATION_REQUIRED',**readiness())
         def receipt(state):
@@ -906,3 +1009,68 @@ class IsolatedExecutionRuntime:
             if current['phase']=='OUTCOME_UNKNOWN':current['reply']=deepcopy(reply)
         self.store.mutate(receipt)
         return dict(status='SOFTWARE_ATTEMPT_RECORDED_AWAITING_OBSERVATION',operation=request['proposal']['operation'],**readiness())
+
+    def _collect(self, state):
+        try:
+            context = self.venue.collect(deepcopy(state))
+        except Exception as exc:
+            if accounts.scoped(state) and getattr(exc, 'http_status', None) == 429:
+                raise accounts.ObservationUnavailable('WAITING_FOR_FRESH_ACCOUNT_OBSERVATION') from None
+            raise
+        return self.store.strip_archived_orders(context)
+
+    def _abort_scoped_entry(self, state, request, reason):
+        cid = request['proposal']['card_id']
+        request.update(phase='ABORTED_UNSENT', certified_unsent=True, unsent_reason=reason)
+        del state['trades'][cid]
+        state.setdefault('entry_blocked', {})[cid] = reason
+        state['events'].append(dict(kind='ABORTED_UNSENT', occurrence_id=cid,
+            at_ms=self.venue.now(), request_id=request['request_id'], reason=reason))
+
+    def _scoped_entry_block(self, state, request, context):
+        """Check the original permission and fresh venue facts before any I/O."""
+        from . import experimental_execution_dispatch as boundary
+        proposal = request['proposal']
+        cid = proposal['card_id']
+        current = state['sources'][cid]
+        source = current['source']
+        now = self.venue.now()
+        if not accounts.allows(state, source):
+            return 'FORMULA_NOT_ALLOWED_FOR_ACCOUNT'
+        if not _source_active(current, now):
+            return 'SOURCE_NOT_ACTIVE_AT_TRANSPORT'
+        if context is None or context.get('basis_revision') != state['revision']:
+            return 'WAITING_FOR_FRESH_ACCOUNT_OBSERVATION'
+        try:
+            snapshots = accounts.inventory(state, context, now)
+        except accounts.ObservationUnavailable:
+            return 'WAITING_FOR_FRESH_ACCOUNT_OBSERVATION'
+        if (request.get('domain') != 'software' or
+                state['routes'].get(proposal['role']) != proposal['account']):
+            return 'SIMULATION_ENTRY_ACCOUNT_MISMATCH'
+        snapshot = next(item for item in snapshots if item['symbol'] == source['symbol'])
+        view, reason = accounts.market_view(state, snapshot)
+        if reason:
+            return reason
+        if life.number(view['position_quantity'], signed=True) or any(
+                order['status'] == 'OPEN' for order in view['orders']):
+            return 'MARKET_NOT_EMPTY_AT_TRANSPORT'
+        evidence = context['entry_accounts'].get(cid, {})
+        if (evidence.get('account') != proposal['account']
+                or type(evidence.get('at_ms')) is not int
+                or not 0 <= now - evidence['at_ms'] <= accounts.FRESH_MS
+                or type(evidence.get('action_headroom')) is not int
+                or evidence['action_headroom'] < roles.ENTRY_ACTION_HEADROOM):
+            return 'WAITING_FOR_FRESH_ACCOUNT_OBSERVATION'
+        try:
+            risk = accounts.risk_snapshot(state, source)
+            boundary._source(source, current, now, entry=False)
+            prepared, action = boundary._terms(request, source, context['metadata'], formula_risk=risk)
+            mark = _number(self._mark(proposal, context, now)['mark_price'])
+            if not entry_mark_allowed(source, prepared['execution'], mark):
+                return 'TESTNET_MARK_OUTSIDE_ORIGINAL_EXITS'
+            order = wire.requested_order(action)
+            return accounts.collateral_reason(context, evidence, source['symbol'],
+                quantity=_number(order['s']), entry=_number(order['p']), mark=mark)
+        except (ValueError, KeyError, TypeError, StateError):
+            return 'FINAL_SIMULATION_ENTRY_EVIDENCE_INVALID'

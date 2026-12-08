@@ -296,7 +296,7 @@ class HistoryMixin:
         if self.domain == 'mainnet':
             from .experimental_live_state import checked, PG_SCHEMA
         else:
-            from .experimental_execution_state import PG_SCHEMA
+            PG_SCHEMA = self.schema
             checked = software_checked
         from .postgres_journal import JournalError
         # Keep the journal's identity and redacted failure policy, but configure
@@ -340,15 +340,15 @@ class HistoryMixin:
         if self.domain == 'mainnet':
             from .experimental_live_state import checked, PG_SCHEMA, LOCK
         else:
-            from .experimental_execution_state import PG_SCHEMA
-            checked, LOCK = software_checked, 1729048361
+            PG_SCHEMA = self.schema
+            checked, LOCK = software_checked, self.lock
         with self.journal._transaction() as conn:
             conn.execute('SELECT pg_advisory_xact_lock(%s)', (LOCK,))
             if self.domain == 'mainnet': self._ready(conn)
             row = conn.execute(f'SELECT value,checksum FROM {PG_SCHEMA}.state WHERE singleton FOR UPDATE').fetchone()
             if row is None: raise _error('EXPLICIT_ISOLATED_INITIALIZATION_REQUIRED')
             state = checked(*row)
-            immutable = {k:deepcopy(state[k]) for k in ('version','domain','routes','agents','not_before_ms','revision') if k in state}
+            immutable = {k:deepcopy(state[k]) for k in ('version','domain','routes','agents','not_before_ms','revision','account_policy') if k in state}
             def save():
                 if any(state.get(k)!=v for k,v in immutable.items()):
                     raise _error('TESTNET_STATE_IDENTITY_CHANGED')

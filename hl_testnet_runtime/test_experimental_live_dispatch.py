@@ -219,6 +219,31 @@ class LiveDispatchTests(unittest.TestCase):
                 self.key_loader.assert_not_called()
                 self.assertEqual(self.http, [])
 
+    def test_hadar_rehearsal_long_cannot_reach_transport_in_either_yoav_route(self):
+        from approved_alert_fixtures import maxpain_alert
+        import approved_alert_contract as approved
+
+        source = maxpain_alert()
+        for role in live.roles.ROLES:
+            with self.subTest(role=role):
+                self.t = approved.moment_ms(source['approved_at']) + 1000
+                self.release['entry_expires_at_ms'] = self.t + 60000
+                route = live.roles.route_for(self.env, role)
+                self.request.update(attempt_at_ms=self.t, prepared_at_ms=self.t, nonce=self.t)
+                self.request['proposal'].update(account=route['account'], role=role,
+                    card_id=source['occurrence_id'], symbol=source['symbol'],
+                    observed_at_ms=self.t, source_at=source['source_at'],
+                    source_expires_at=source['expires_at'])
+                self.context.update(source=source, current_source=dict(source=source,
+                    plan_digest=approved.plan_digest(source), entry_permission='WAITING', cancellation=None),
+                    agent=route['agent'])
+                self.persisted = deepcopy(self.request)
+                with self.assertRaisesRegex(live.DefinitelyNotSubmitted, 'FORMULA_NEW_ENTRIES_DISABLED'):
+                    self.send()
+                self.key_loader.assert_not_called()
+                self.assertFalse(self.signed)
+                self.assertFalse(self.http)
+
     def test_price_crossing_during_signing_blocks_http(self):
         self.sign_hook = lambda _: self.context['market'].update(mark_price='2.02')
         with self.assertRaisesRegex(live.DefinitelyNotSubmitted, 'OUTSIDE_FROZEN_EXITS'): self.send()
