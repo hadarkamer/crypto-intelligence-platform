@@ -367,6 +367,12 @@ class ProductionPathTests(DeliveryPostgresFixture):
         opened = contract.moment_ms(signal['source_at'])
         def time(ms):
             return datetime.fromtimestamp(ms / 1000, timezone.utc)
+        def insert_bar(start, *, opening, high, low, close):
+            with self.journal._connect(autocommit=True) as conn:
+                conn.execute('''INSERT INTO public.research_price_archive_bars
+                    (route,symbol,open_time_utc,close_time_utc,open,high,low,close,volume,created_at_utc)
+                    VALUES ('HYPERLIQUID_PERP_TRADE_1M','XRP',%s,%s,%s,%s,%s,%s,NULL,%s)''',
+                    (time(start), time(start+59_999), opening, high, low, close, time(start+60_000)))
         migration = Path(__file__).resolve().parents[1] / 'migrations' / '044_continuous_price_archive.sql'
         with self.journal._connect(autocommit=True) as conn:
             conn.execute('DROP TABLE IF EXISTS public.research_price_archive_bars CASCADE')
@@ -375,13 +381,28 @@ class ProductionPathTests(DeliveryPostgresFixture):
             conn.execute('''ALTER TABLE public.research_price_archive_bars
                 DROP CONSTRAINT IF EXISTS research_price_archive_bars_route_check,
                 DROP CONSTRAINT IF EXISTS research_price_archive_bars_check''')
-            conn.execute('''INSERT INTO public.research_price_archive_bars
-                (route,symbol,open_time_utc,close_time_utc,open,high,low,close,volume,created_at_utc)
-                VALUES ('HYPERLIQUID_PERP_TRADE_1M','XRP',%s,%s,100,100,98.5,98.8,NULL,%s)''',
-                (time(opened), time(opened+59_999), time(opened+60_000)))
-        self.venue.now_ms = opened + 61_000
+        insert_bar(opened+60_000, opening=98.8, high=98.9, low=98.7, close=98.8)
+        original_stop = self.live_exits()['Stop Market']
+        before = len(self.venue.sent)
+        self.venue.now_ms = opened + 121_000
         self.venue.mark = '98.8'
+        self.assertEqual(self.service.tick()['status'], 'OBSERVED_NO_ACTION')
+        self.assertEqual(self.store.load()['trades'][signal['occurrence_id']]['source_archive_wait_reason'],
+                         'SOURCE_REFERENCE_WINDOW_GAP')
+        self.assertEqual(self.live_exits()['Stop Market'], original_stop)
+
+        insert_bar(opened, opening=100, high=100, low=98.5, close=98.8)
+        self.venue.now_ms = opened + 155_000
+        self.assertEqual(self.service.tick()['status'], 'OBSERVED_NO_ACTION')
+        self.assertEqual(self.store.load()['trades'][signal['occurrence_id']]['source_archive_wait_reason'],
+                         'SOURCE_CLOSED_RANGE_STALE')
+        self.assertEqual(self.live_exits()['Stop Market'], original_stop)
+        self.assertEqual(len(self.venue.sent), before)
+
+        insert_bar(opened+120_000, opening=98.8, high=98.9, low=98.7, close=98.8)
+        self.venue.now_ms = opened + 181_000
         self.assertEqual(self.service.tick()['operation'], 'AMEND_EXIT')
+        self.assertNotIn('source_archive_wait_reason', self.store.load()['trades'][signal['occurrence_id']])
         self.assertEqual(Decimal(self.live_exits()['Stop Market']['limitPx']),
                          Decimal(signal['policy']['locked_stop']))
         self.assertEqual(self.live_exits()['Stop Market']['sz'], '2')
