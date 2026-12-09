@@ -13,7 +13,7 @@ from .experimental_execution_runtime import FINAL, IsolatedExecutionRuntime, _so
 from .experimental_plan_store import reduce_source
 from .experimental_runtime_owner import OwnerError, ProcessLease
 from .hadar_account_read import ADDRESS_ENV
-from .hadar_release_observation import AccountObserver, ReadWait, SYMBOLS
+from .hadar_release_observation import AccountObserver, ReadWait
 from .hadar_release_state import DB_ENV, HadarJournal, HadarReadinessState, HadarTradingState
 from .hadar_signal_relay import SECRET_ENV, permitted
 from .request_budget import Budget
@@ -81,7 +81,7 @@ class Service:
         self.collateral_status = 'COLLATERAL_NOT_OBSERVED'
 
     def ingest(self, message, *, now, not_before):
-        if not permitted(message):
+        if not permitted(message, self.store.roster):
             raise IntakeError('FORMULA_NOT_ROUTED_TO_HADAR')
         cid = message['occurrence_id']
         def receive(state):
@@ -114,7 +114,7 @@ class Service:
 
     def probe(self):
         self.signer_status = self.observer.check_signer()
-        sample = self.observer.observe(SYMBOLS)
+        sample = self.observer.observe({symbol for _, _, symbol, _ in self.store.roster})
         self.collateral_status = 'COLLATERAL_OBSERVED'
         return sample
 

@@ -9,8 +9,12 @@ from .filled_quantity_dispatch import requested_order
 HADAR = 'hadar'
 YOAV_ROLES = ('long_account', 'short_account')
 ACTIVE_SHORTS = frozenset((*identity, 'SHORT') for identity in contract.NEW_ENTRY_IDENTITIES)
+HADAR_SUPPORTED_LONGS = frozenset((
+    ('maxpain', 'ETH_MAXPAIN_LONG_DIST1_3', 'ETH', 'LONG'),
+    ('maxpain', 'XRP_MAXPAIN_LONG_DIST2_4_SHORT_TF', 'XRP', 'LONG'),
+))
+HADAR_MAINNET_IDENTITIES = ACTIVE_SHORTS | HADAR_SUPPORTED_LONGS
 # A historical approved-alert fixture exercises a long and the private route.
-# The four active shorts are the only proposed roster. DOGE remains research.
 REHEARSAL_LONG = ('maxpain', 'HYPE_MAXPAIN_DIST05_15_LONG_TF', 'HYPE', 'LONG')
 HADAR_ALLOCATION = '100'
 YOAV_ALLOCATION = '40'
@@ -23,7 +27,7 @@ class ObservationUnavailable(StateError):
 
 
 def account_policy(recipient, roster):
-    allowed = {HADAR: ACTIVE_SHORTS | {REHEARSAL_LONG},
+    allowed = {HADAR: HADAR_MAINNET_IDENTITIES | {REHEARSAL_LONG},
                'short_account': ACTIVE_SHORTS, 'long_account': frozenset()}
     identities = {tuple(row) for row in roster}
     if recipient not in allowed or not identities <= allowed[recipient]:
@@ -34,8 +38,12 @@ def account_policy(recipient, roster):
 
 def scoped(state):
     policy = state.get('account_policy')
-    return policy is not None and (state.get('domain') == 'software'
-        or state.get('domain') == 'mainnet' and policy == account_policy(HADAR, ACTIVE_SHORTS))
+    if policy is None or state.get('domain') == 'software':
+        return policy is not None
+    if state.get('domain') != 'mainnet' or policy.get('recipient') != HADAR:
+        return False
+    roster = {tuple(identity) for identity in policy['roster']}
+    return roster <= HADAR_MAINNET_IDENTITIES and policy == account_policy(HADAR, roster)
 
 
 def allows(state, message):

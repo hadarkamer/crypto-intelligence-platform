@@ -6,6 +6,7 @@ import approved_alert_contract as contract
 from hyperliquid.utils.signing import sign_l1_action
 
 from . import card_lifecycle as life, filled_quantity_dispatch as wire
+from . import experimental_account_simulation as accounts
 from .experimental_execution_runtime import _remaining, _source_active
 from .experimental_execution_state import StateError
 from .experimental_live_dispatch import _signature
@@ -23,18 +24,23 @@ def _action(state, request, account, now):
     source = state['sources'][cid]
     trade = state['trades'][cid]
     action = wire.canonical_wire_action(proposal['action'])
+    side = trade['side']
+    role = 'long_account' if side == 'LONG' else 'short_account'
     if (state['account_policy']['recipient'] != 'hadar'
-            or state['routes']['short_account'] != account
+            or state['routes'][role] != account
             or any(value != account for value in (trade['account'], proposal['account']))
-            or proposal['role'] != 'short_account' or trade['side'] != 'SHORT'
-            or proposal['symbol'] != trade['symbol'] or not permitted(trade['source'])):
+            or proposal['role'] != role or side != trade['source']['side']
+            or proposal['symbol'] != trade['symbol'] or trade['symbol'] != trade['source']['symbol']
+            or not permitted(trade['source'], accounts.HADAR_MAINNET_IDENTITIES)):
         raise HadarDispatchError('HADAR_EXACT_ACCOUNT_AND_FORMULA_REQUIRED')
     if proposal['operation'] == 'ENTRY':
-        if (not permitted(source['source']) or not _source_active(source, now)
+        if (source['source']['side'] != side or source['source']['rule_id'] != trade['source']['rule_id']
+                or not accounts.allows(state, source['source']) or not _source_active(source, now)
                 or proposal['source_expires_at'] != source['source']['expires_at']
                 or action['type'] != 'order' or trade['entry_request'] != request['request_id']
+                or wire.requested_order(action)['a'] != trade['asset']['index']
                 or wire.requested_order(action)['r'] is not False
-                or wire.requested_order(action)['b'] is not False):
+                or wire.requested_order(action)['b'] is not (side == 'LONG')):
             raise HadarDispatchError('HADAR_ENTRY_AUTHORITY_NOT_CURRENT')
     else:
         oid = None
@@ -47,7 +53,8 @@ def _action(state, request, account, now):
         if action['type'] != 'cancel':
             order = wire.requested_order(action)
             if (proposal['leg'] not in ('STOP', 'TAKE_PROFIT') or order['r'] is not True
-                    or order['b'] is not True or life.number(order['s']) != _remaining(trade)):
+                    or order['a'] != trade['asset']['index'] or order['b'] is not (side == 'SHORT')
+                    or life.number(order['s']) != _remaining(trade)):
                 raise HadarDispatchError('HADAR_EXACT_OWNED_PROTECTION_QUANTITY_REQUIRED')
     return action
 
