@@ -7,6 +7,7 @@ from . import card_lifecycle as life, checks, filled_quantity_dispatch as wire
 from .card_sync_evidence import PublicReader
 from . import experimental_account_simulation as accounts
 from . import experimental_external_activity as external
+from . import hadar_dispatch
 from .experimental_execution_runtime import FINAL, IsolatedExecutionRuntime, _lane, _remaining, _source_active, _sum
 from .experimental_live_dispatch import LiveDispatchError, post_exchange
 from .experimental_live_runtime import LOCAL_ENTRY_REFUSALS, TestnetExecutionRuntime
@@ -59,7 +60,8 @@ class HadarVenue:
     def collect(self, state):
         self.wait_status = None
         now = self.now()
-        candidates = {cid for cid, source in state['sources'].items() if _source_active(source, now)}
+        candidates = {cid for cid, source in state['sources'].items()
+                      if hadar_dispatch.pilot_entry_allowed(source['source']) and _source_active(source, now)}
         symbols = {state['sources'][cid]['source']['symbol'] for cid in candidates}
         symbols.update(t['symbol'] for t in state['trades'].values() if t['phase'] not in FINAL)
         pending = [r for r in state['requests'].values() if external.request_pending(state, r)]
@@ -213,6 +215,8 @@ class HadarExecutionRuntime(IsolatedExecutionRuntime):
         TestnetExecutionRuntime._rejections(self, state, {'rejected_requests': facts}, now)
 
     def _admit(self, state, cid, context, now, *, risk_snapshot=None):
+        if not hadar_dispatch.pilot_entry_allowed(state['sources'][cid]['source']):
+            return None
         # An observation funded for protection can resolve the last unknown
         # request mid-cycle. Save that proof and admit only on a new risk read.
         if (cid not in state['trades'] and _source_active(state['sources'][cid], now)

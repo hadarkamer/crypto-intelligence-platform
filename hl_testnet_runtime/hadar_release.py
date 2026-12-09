@@ -7,8 +7,9 @@ import threading
 import time
 
 import approved_alert_contract as contract
-from . import checks, experimental_plan_intake as intake
+from . import checks, experimental_plan_intake as intake, hadar_dispatch
 from .card_sync_evidence import PublicReader
+from .experimental_external_activity import request_pending
 from .experimental_execution_runtime import FINAL, IsolatedExecutionRuntime, _source_active
 from .experimental_plan_store import reduce_source
 from .experimental_runtime_owner import OwnerError, ProcessLease
@@ -27,6 +28,7 @@ EXECUTION_FENCE_ENV = 'HADAR_EXECUTION_NOT_BEFORE'
 COMMIT_ENV = 'HADAR_EXECUTION_APPROVED_COMMIT'
 PRICE_ARCHIVE_ENV = 'HADAR_PRICE_ARCHIVE_URL'
 HADAR_SERVICE = 'srv-dcbhkstg1s2s73d0u6mg'
+PILOT_WATCH_FAMILIES = frozenset(('xrp_liquidity_inverse', contract.HYPE_WATCH_FAMILY))
 _status = 'HADAR_RELEASE_NOT_CONFIGURED'
 _service = None
 
@@ -40,11 +42,11 @@ class EntryReview(IsolatedExecutionRuntime):
     def __init__(self, store):
         self.store = store
 
-    def evaluate(self, state, context, now):
+    def evaluate(self, state, context, now, occurrences):
         trial = deepcopy(state)
         self._cycle_proposal(trial, context, now, entries_enabled=False)
         results = {}
-        for cid in sorted(trial['sources'], key=lambda key: (
+        for cid in sorted(occurrences, key=lambda key: (
                 trial['sources'][key]['source']['source_at'], key)):
             item = trial['sources'][cid]
             if not _source_active(item, now):
@@ -70,11 +72,13 @@ class EntryReview(IsolatedExecutionRuntime):
 
 
 class Service:
+    probe_symbols = SYMBOLS
+
     def __init__(self, store, observer, key):
         if not isinstance(key, str) or not intake.HEX.fullmatch(key):
             raise IntakeError('HADAR_INTAKE_SECRET_REQUIRED')
         self.store, self.observer, self.key = store, observer, key
-        self.worker = EntryReview(store)
+        self.reviewer = EntryReview(store)
         self.wake = threading.Event()
         self.entry_status = 'AWAITING_APPROVED_ALERT'
         self.signer_status = 'API_WALLET_UNCHECKED'
@@ -90,6 +94,10 @@ class Service:
             source, changed = reduce_source(state['sources'].get(cid), message,
                 now=now, not_before=not_before, domain=self.store.domain)
             if changed:
+                if (self.store.domain == 'mainnet' and message['family'] == 'r2732'
+                        and not hadar_dispatch.pilot_entry_allowed(message)
+                        and source['entry_permission'] == 'WAITING' and cid not in state['trades']):
+                    source.update(entry_permission='RETIRED', terminal_reason='HADAR_PILOT_ENTRY_PAUSED')
                 state['sources'][cid] = source
                 state['events'].append(dict(occurrence_id=cid, kind='SOURCE_' + message['kind'],
                                             at_ms=contract.moment_ms(now), recipient='hadar'))
@@ -114,31 +122,36 @@ class Service:
 
     def probe(self):
         self.signer_status = self.observer.check_signer()
-        sample = self.observer.observe(SYMBOLS)
+        sample = self.observer.observe(self.probe_symbols)
         self.collateral_status = 'COLLATERAL_OBSERVED'
         return sample
 
-    def tick(self):
-        state = self.store.load()
-        def pending(value):
-            return {cid: row['source'] for cid, row in value['sources'].items()
-                    if row['entry_permission'] == 'WAITING' and
-                    value.get('readiness_decisions', {}).get(cid, {}).get('decision') != 'WOULD_ENTER'}
-        messages = pending(state)
+    def _review(self, state, messages, *, defer=False):
         if not messages:
             return {}
+        review_state = state
+        if self.store.domain == 'mainnet':
+            # Shadow admission uses current venue collateral and coin activity,
+            # independently of the live journal's orders and reservations.
+            review_state = {**state, 'sources': {cid: state['sources'][cid] for cid in messages},
+                'trades': {}, 'requests': {}, 'snapshots': {}, 'formula_states': {}}
         start = self.observer.now()
         eligible = {cid: msg for cid, msg in messages.items()
                     if contract.moment_ms(msg['approved_at']) <= start < contract.moment_ms(msg['expires_at'])}
         results = {}
-        if eligible:
+        if defer:
+            results.update({cid: dict(decision='OBSERVATION_DEFERRED_FOR_SOL') for cid in eligible
+                            if cid not in state.get('readiness_decisions', {})})
+        elif eligible:
             coins = {msg['symbol'] for msg in eligible.values()}
             try:
                 initial = self.observer.observe(coins)
-                first = self.worker.evaluate(state, self.observer.context(state, initial), self.observer.now())
+                first = self.reviewer.evaluate(review_state, self.observer.context(review_state, initial),
+                                               self.observer.now(), eligible)
                 if any(result['decision'] == 'WOULD_ENTER' for result in first.values()):
                     final = self.observer.observe(coins)
-                    first = self.worker.evaluate(state, self.observer.context(state, final), self.observer.now())
+                    first = self.reviewer.evaluate(review_state, self.observer.context(review_state, final),
+                                                   self.observer.now(), eligible)
                 self.collateral_status = 'COLLATERAL_OBSERVED'
                 results.update(first)
             except ReadWait as exc:
@@ -146,6 +159,8 @@ class Service:
             except (ValueError, KeyError, TypeError):
                 results.update({cid: dict(decision='WAITING_FOR_FRESH_ACCOUNT_OBSERVATION') for cid in eligible})
         now = self.observer.now()
+        if not results and not any(now >= contract.moment_ms(msg['expires_at']) for msg in messages.values()):
+            return {}
         def commit(current):
             if current['revision'] != state['revision']:
                 return {}
@@ -169,8 +184,20 @@ class Service:
             self.entry_status = 'DECISION_RECORDED'
         return decisions
 
+    def _pending_reviews(self, state):
+        reviews = state.get('readiness_decisions', {})
+        return {cid: row['source'] for cid, row in state['sources'].items()
+                if row['entry_permission'] == 'WAITING'
+                and reviews.get(cid, {}).get('decision') != 'WOULD_ENTER'}
+
+    def tick(self):
+        state = self.store.load()
+        return self._review(state, self._pending_reviews(state))
+
 
 class ExecutionService(Service):
+    probe_symbols = ('SOL',)
+
     def __init__(self, store, observer, key, owner, budget, prices):
         from .hadar_execution import HadarExecutionRuntime, HadarVenue
         super().__init__(store, observer, key)
@@ -179,12 +206,27 @@ class ExecutionService(Service):
     def tick(self):
         state = self.store.load()
         waiting = any(source['entry_permission'] == 'WAITING' and cid not in state['trades']
+                      and hadar_dispatch.pilot_entry_allowed(source['source'])
                       for cid, source in state['sources'].items())
-        if not waiting and not any(trade['phase'] not in FINAL for trade in state['trades'].values()):
-            return {}
-        result = self.worker.run_once(entries_enabled=self.worker.venue.entries_enabled())
-        self.entry_status = result['status']
-        return result
+        active = any(trade['phase'] not in FINAL for trade in state['trades'].values())
+        result = None
+        defer = False
+        if waiting or active:
+            reconciling = any(request_pending(state, request) for request in state['requests'].values())
+            result = self.worker.run_once(entries_enabled=self.worker.venue.entries_enabled())
+            state = self.store.load()
+            defer = (reconciling or (waiting and self.worker.venue.entries_enabled())
+                     or result['status'] != 'OBSERVED_NO_ACTION'
+                     or any(request_pending(state, request) for request in state['requests'].values()))
+        watches = {cid: msg for cid, msg in self._pending_reviews(state).items()
+                   if msg['family'] in PILOT_WATCH_FAMILIES}
+        decisions = self._review(state, watches, defer=defer)
+        if not waiting and not active and state['sources']:
+            self.worker._compact_history()
+        if result is not None:
+            self.entry_status = result['status']
+            return result
+        return decisions
 
 
 def configuration(env):

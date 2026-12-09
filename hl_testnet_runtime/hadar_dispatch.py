@@ -17,6 +17,13 @@ class HadarDispatchError(StateError):
     """A redacted local refusal before any exchange write."""
 
 
+def pilot_entry_allowed(message):
+    """The release approval covers one exact Hadar entry identity."""
+    return (contract.is_approved(message) and
+            tuple(message.get(key) for key in ('family', 'rule_id', 'symbol', 'side')) ==
+            ('sol_sff1361', 'SFF1361_SOL_RECENT', 'SOL', 'SHORT'))
+
+
 def _action(state, request, account, now):
     proposal = request['proposal']
     cid = proposal['card_id']
@@ -30,9 +37,13 @@ def _action(state, request, account, now):
             or proposal['symbol'] != trade['symbol'] or not permitted(trade['source'])):
         raise HadarDispatchError('HADAR_EXACT_ACCOUNT_AND_FORMULA_REQUIRED')
     if proposal['operation'] == 'ENTRY':
-        if (not permitted(source['source']) or not _source_active(source, now)
+        if (proposal['symbol'] != source['source']['symbol'] or not pilot_entry_allowed(source['source'])
+                or not pilot_entry_allowed(trade['source'])):
+            raise HadarDispatchError('HADAR_PILOT_ENTRY_FORMULA_DENIED')
+        if (not _source_active(source, now)
                 or proposal['source_expires_at'] != source['source']['expires_at']
                 or action['type'] != 'order' or trade['entry_request'] != request['request_id']
+                or wire.requested_order(action)['a'] != trade['asset']['index']
                 or wire.requested_order(action)['r'] is not False
                 or wire.requested_order(action)['b'] is not False):
             raise HadarDispatchError('HADAR_ENTRY_AUTHORITY_NOT_CURRENT')
