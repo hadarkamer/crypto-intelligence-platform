@@ -9,14 +9,17 @@ import unittest
 from unittest.mock import patch
 
 import approved_alert_contract as contract
-from approved_alert_fixtures import formula_alert
+from approved_alert_fixtures import formula_alert, maxpain_alert
 from eth_account import Account
 from hyperliquid.utils.signing import recover_agent_or_user_from_l1_action
 
 from . import hadar_release as release
+from . import experimental_plan_intake as intake
 from . import hadar_release_observation as observation
 from . import hadar_signal_relay as relay
 from .experimental_execution_runtime import _lane
+from .experimental_account_simulation import ACTIVE_SHORTS, HADAR_SUPPORTED_LONGS
+from .experimental_plan_store import encoded
 from .experimental_price_evidence import ArchivedPriceEvidence
 from .experimental_runtime_owner import OwnerError, ProcessLease
 from .experimental_source_archive import ReadOnlySourceArchive
@@ -199,6 +202,108 @@ class ProductionPathTests(DeliveryPostgresFixture):
     def live_exits(self):
         return {row['order']['orderType']: row['order'] for row in self.venue.book.values()
                 if row['status'] == 'open' and row['order']['reduceOnly']}
+
+    def long_signal(self, symbol):
+        rule = next(rule for _, rule, coin, _ in HADAR_SUPPORTED_LONGS if coin == symbol)
+        terms = {'ETH': ('100', '94', '105', '106'),
+                 'XRP': ('100', '91', '103', '103')}
+        entry, stop, take, target = terms[symbol]
+        msg = maxpain_alert(approved_ms=SOURCE_TIME + 60_000, entry=entry, stop=stop, take_profit=take)
+        msg.update(symbol=symbol, rule_id=rule, original_target=target)
+        msg['policy']['source_price'] = f'HYPERLIQUID_{symbol}_PERPETUAL_TRADE_1M'
+        msg['proof'].update(episode_key=target, timeframe='24h')
+        msg['occurrence_id'] = contract.occurrence_id(msg)
+        return contract.validate(msg)
+
+    def deliver_direct(self, msg):
+        stamp = str(self.venue.now() // 1000)
+        raw = encoded(msg).encode()
+        return self.service.accept(raw, {'X-Plan-Timestamp': stamp,
+            'X-Plan-Signature': intake.signature(KEY, stamp, raw)})
+
+    def rehearse_long_roster(self):
+        # This explicit roster exists only in the disposable database. The
+        # shipped roster and collector relay continue to reject both longs.
+        self.enterContext(patch.object(HadarTradingState, 'roster', ACTIVE_SHORTS | HADAR_SUPPORTED_LONGS))
+        with self.journal._transaction() as conn:
+            conn.execute(f'DROP SCHEMA {HadarTradingState.schema} CASCADE')
+        self.store = HadarTradingState.for_ci(self.journal, ADDRESS, FENCE)
+        self.store.initialize_readiness()
+        self.service = self.open_execution()
+
+    def advance_past_budget_window(self):
+        # The exchange uses a simulated clock. Align the disposable request
+        # ledger with one elapsed REST window without extending any signal.
+        self.venue.now_ms += 70_000
+        with self.journal._transaction() as conn:
+            conn.execute(f"UPDATE {TICKETS} SET admitted_at=admitted_at-interval '70 seconds'")
+
+    def test_exact_long_is_not_admitted_by_the_shipped_roster(self):
+        for symbol in ('ETH', 'XRP'):
+            with self.assertRaisesRegex(release.IntakeError, 'FORMULA_NOT_ROUTED_TO_HADAR'):
+                self.deliver_direct(self.long_signal(symbol))
+        self.assertFalse(self.store.load()['sources'])
+        self.assertFalse(self.venue.sent)
+
+    def test_long_and_short_same_account_with_partial_and_full_protection_while_halted(self):
+        self.rehearse_long_roster()
+        long = self.long_signal('ETH')
+        self.assertEqual(self.deliver_direct(long)['status'], 'RECORDED')
+        sol = self.publish_next()
+        self.venue.lose_reply = True
+        self.assertEqual(self.service.tick()['status'], 'OUTCOME_UNKNOWN_RECONCILIATION_REQUIRED')
+        self.owner.release()
+        self.owner = ProcessLease.for_ci(self.journal)
+        self.assertTrue(self.owner.acquire())
+        self.service = self.open_execution()
+        self.assertEqual(self.deliver_direct(long)['status'], 'DUPLICATE')
+        self.assertEqual(self.service.tick()['status'], 'OBSERVED_NO_ACTION')
+        self.advance_past_budget_window()
+        second = self.service.tick()
+        self.assertEqual(second.get('operation'), 'ENTRY', (second, self.store.load().get('entry_blocked')))
+        orders = {row['order']['coin']: row['order'] for row in self.venue.book.values()}
+        self.assertEqual({symbol: row['side'] for symbol, row in orders.items()}, {'ETH': 'B', 'SOL': 'A'})
+        while_halted = ('0.30', orders['SOL']['sz'])
+        self.venue.fill(orders['ETH']['oid'], while_halted[0])
+        self.venue.fill(orders['SOL']['oid'], while_halted[1])
+        self.env[release.ENTRY_ENV] = 'false'
+        self.advance_past_budget_window()
+
+        def assert_coverage(symbol, qty, side):
+            exits = [r['order'] for r in self.venue.book.values() if r['status'] == 'open'
+                     and r['order']['coin'] == symbol and r['order']['reduceOnly']]
+            self.assertEqual({x['orderType'] for x in exits}, {'Stop Market', 'Take Profit Limit'})
+            self.assertTrue(all(x['side'] == side and Decimal(x['sz']) == Decimal(qty) for x in exits))
+
+        self.settle(5)
+        assert_coverage('ETH', while_halted[0], 'A')
+        assert_coverage('SOL', while_halted[1], 'B')
+        remainder = Decimal(orders['ETH']['origSz']) - Decimal(while_halted[0])
+        self.venue.fill(orders['ETH']['oid'], str(remainder))
+        self.settle(3)
+        assert_coverage('ETH', orders['ETH']['origSz'], 'A')
+        assert_coverage('SOL', while_halted[1], 'B')
+        self.assertEqual(len([r for r in self.venue.book.values() if not r['order']['reduceOnly']]), 2)
+        saved = self.store.load()
+        for signal in (long, sol):
+            trade = saved['trades'][signal['occurrence_id']]
+            self.assertEqual(trade['account'], ADDRESS)
+            self.assertEqual(Decimal(trade['simulation_risk']['planned_usd']), Decimal(5))
+            entry = saved['requests'][trade['entry_request']]
+            self.assertLess(entry['attempt_at_ms'], contract.moment_ms(signal['expires_at']))
+
+    def test_opposite_xrp_signals_share_one_market_in_hadar(self):
+        self.rehearse_long_roster()
+        long = self.long_signal('XRP')
+        self.assertEqual(self.deliver_direct(long)['status'], 'RECORDED')
+        short = self.publish_next('xrp_liquidity_inverse', 'opposite')
+        self.assertEqual(self.service.tick()['operation'], 'ENTRY')
+        self.settle(2)
+        state = self.store.load()
+        self.assertEqual(set(state['trades']), {long['occurrence_id']})
+        self.assertEqual(state['entry_blocked'][short['occurrence_id']],
+                         'SHARED_MARKET_INDEPENDENT_EXITS_NOT_ISOLATED')
+        self.assertEqual(len(self.venue.sent), 1)
 
     def test_lost_reply_duplicate_restart_and_two_partial_fills_resize_both_exits(self):
         signal = self.publish_next()

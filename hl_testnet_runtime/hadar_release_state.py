@@ -34,6 +34,7 @@ class HadarJournal(PostgresJournal):
 
 class HadarReadinessState(PostgresExecutionState):
     """Dedicated readiness records using the tested per-account state format."""
+    roster = ACTIVE_SHORTS
     def __init__(self, journal, account, not_before_ms):
         if type(journal) is not HadarJournal:
             raise StateError('DEDICATED_HADAR_DATABASE_REQUIRED')
@@ -51,16 +52,16 @@ class HadarReadinessState(PostgresExecutionState):
         self.journal = journal
         self.account = life.address(account)
         self.not_before_ms = life.moment(not_before_ms)
-        self.policy = account_policy(HADAR, ACTIVE_SHORTS)
+        self.policy = account_policy(HADAR, self.roster)
         self.routes = dict(long_account=self.account, short_account=self.account)
 
     def initialize_readiness(self):
-        self.initialize_account(recipient=HADAR, roster=ACTIVE_SHORTS, not_before_ms=self.not_before_ms)
+        self.initialize_account(recipient=HADAR, roster=self.roster, not_before_ms=self.not_before_ms)
         self.initialize_history()
         def save_allocations(state):
             state.setdefault('readiness_allocations', {
                 rule: dict(allocation_usd='100', maximum_planned_risk_usd='5')
-                for _, rule, _, _ in ACTIVE_SHORTS})
+                for _, rule, _, _ in self.roster})
         self.mutate(save_allocations)
 
     def _checked(self, raw, checksum):

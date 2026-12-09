@@ -10,7 +10,7 @@ from .hadar_account_read import _retry_delay
 from .two_account_execution import entry_action_headroom
 
 KEY_ENV = 'HADAR_HYPERLIQUID_API_PRIVATE_KEY'
-SYMBOLS = ('HYPE', 'SOL', 'XRP')
+SYMBOLS = ('HYPE', 'SOL', 'XRP', 'ETH')
 
 
 class ReadWait(ValueError):

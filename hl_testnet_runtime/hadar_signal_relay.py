@@ -21,9 +21,9 @@ BATCH = 16
 INTERVAL_SECONDS = 5
 
 
-def permitted(message):
+def permitted(message, roster=ACTIVE_SHORTS):
     identity = tuple(message.get(key) for key in ('family', 'rule_id', 'symbol', 'side'))
-    return contract.is_approved(message) and identity in ACTIVE_SHORTS
+    return contract.is_approved(message) and identity in roster
 
 
 class Relay:
