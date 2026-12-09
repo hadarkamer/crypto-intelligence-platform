@@ -416,7 +416,7 @@ def evaluate_xrp_liquidity_inverse(snapshot, now_ms):
 
 
 def target_episode_continues(targets, new_target, previous_seen_ms, current_seen_ms,
-                             max_gap_ms=None):
+                             max_gap_ms=None, *, ratio_tolerance=0):
     """Cumulative target range, never pairwise chaining across 0.4%."""
     prices = [_price(v) for v in targets] + [_price(new_target)]
     previous, current = _integer(previous_seen_ms), _integer(current_seen_ms)
@@ -424,7 +424,7 @@ def target_episode_continues(targets, new_target, previous_seen_ms, current_seen
         return False
     if max_gap_ms is not None and current - previous > _integer(max_gap_ms):
         return False
-    return max(prices) / min(prices) <= 1.004
+    return max(prices) / min(prices) <= 1.004 + ratio_tolerance
 
 
 def pending_cancel_reason(decision, now_ms, *, fully_filled=False,

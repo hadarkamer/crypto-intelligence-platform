@@ -30,6 +30,9 @@ HYPE_MEASUREMENT = 'watch-scan-measurements-v1'
 HYPE_EVALUATION = 'watch-scan-timeframe-formulas-v1'
 HYPE_POPULATION = 'watch-all-scan-observations-v1'
 HYPE_PARENT_POLICY = 'btc-parent-close-reversal-200bps-v1'
+OCONF_TIMEFRAME_ORDER = {
+    timeframe: rank for rank, timeframe in enumerate(('12h', '24h', '48h', '3d', '1w', '2w', '1m'))
+}
 
 
 def map_hype_watch_row(row, now_ms):
@@ -283,6 +286,24 @@ def _family(coin, module_name, family_name, observed, received):
         source_module=module_name, source_family=family_name)
 
 
+def _select_oconf_confirmation(items):
+    ranked = []
+    for item in items:
+        if (item['side'] != 'LONG' or item.get('target_direction') != 'DOWN'
+                or item.get('calculation_validation_errors')
+                or item['maxpain_confirmation'].get('status') not in ('CONFIRMED', 'STRONG_CONFIRMED')):
+            continue
+        try:
+            score, target, current = (
+                Decimal(str(item[name])) for name in ('score', 'target_price', 'current_price')
+            )
+        except (KeyError, ArithmeticError):
+            continue
+        if all(value.is_finite() for value in (score, target, current)) and 0 < target < current:
+            ranked.append(((-score, OCONF_TIMEFRAME_ORDER.get(item['timeframe'], 99), item['item_id']), item))
+    return min(ranked, key=lambda candidate: candidate[0])[1] if ranked else None
+
+
 def map_watch_capture(score_bundle, decision_bundle, raw_snapshot, received_at_ms):
     """Map authenticated product capture shapes; independently isolate formulas.
 
@@ -302,20 +323,17 @@ def map_watch_capture(score_bundle, decision_bundle, raw_snapshot, received_at_m
     candidates, confirmations, errors = [], [], []
     for symbol in sorted(rules.CT009_SYMBOLS):
         coin, decisions = score_bundle['coins'][symbol], decision_bundle['coins'][symbol]
-        for item in decisions['prepared_items']:
-            if not alert_delivery_policy.selected_rule_enabled(rules.OCONF0034_13):
-                break
-            if item['side'] != 'LONG' or item['maxpain_confirmation'].get('status') not in ('CONFIRMED', 'STRONG_CONFIRMED'):
-                continue
+        item = (_select_oconf_confirmation(decisions['prepared_items'])
+                if alert_delivery_policy.selected_rule_enabled(rules.OCONF0034_13) else None)
+        if item is not None:
             identity = cycle + ':' + item['item_id']
-            snapshot = _base(identity, symbol, 'SHORT', observed, received_at_ms)
+            snapshot = _base(identity, symbol, 'SHORT', received_at_ms, received_at_ms)
+            snapshot['valid_until_ms'] = observed + SOURCE_WINDOW_MS
             try:
-                if Decimal(str(item['target_price'])) >= Decimal(str(item['current_price'])):
-                    raise ValueError('MP target does not point down')
+                source_row = next(x for x in coin['sources']['maxpain_operational_rows'] if x['timeframe'] == item['timeframe'])
+                target_at = ms(source_row['source_observed_at_utc'])
                 for name, value in (('confirmation_type', 'MP'), ('confirmation_confirmed', True),
                                     ('target_price', item['target_price'])):
-                    source_row = next(x for x in coin['sources']['maxpain_operational_rows'] if x['timeframe'] == item['timeframe'])
-                    target_at = ms(source_row['source_observed_at_utc'])
                     _field(snapshot, name, value, observed=target_at, expires=target_at+SOURCE_WINDOW_MS)
                 confirmations.append(deepcopy(snapshot))
                 for prefix, module in (('oi', 'positioning'), ('futures', 'futures_flow'), ('spot', 'spot_flow')):
@@ -324,7 +342,7 @@ def map_watch_capture(score_bundle, decision_bundle, raw_snapshot, received_at_m
                             coin, module, family, observed, received_at_ms)
                 candidates.append(dict(formula_id=rules.OCONF0034_13, snapshot=snapshot,
                     metadata=dict(cycle_id=cycle, timeframe=item['timeframe'])))
-            except (ValueError, KeyError, TypeError, ArithmeticError) as exc:
+            except (ValueError, KeyError, TypeError, ArithmeticError, StopIteration) as exc:
                 errors.append(dict(formula_id=rules.OCONF0034_13, symbol=symbol, reason=str(exc)))
         if symbol == 'SOL':
             try:
@@ -420,8 +438,11 @@ def capture_watch(conn, scope, score_bundle, decision_bundle, raw_snapshot, rece
             target['observed_at_ms'], target['valid_until_ms']]
         if not any(x[0] == compact[0] for x in state['confirmations']):
             state['confirmations'].append(compact)
-    # MP repeat needs any earlier distinct snapshot, not every duplicate TF
-    # carrying an identical target. Two latest distinct snapshots per exact
+            if record['received_at_ms'] > state['activated_ms']:
+                # A selected confirmation advances the event even if the
+                # derivative scores cannot later turn it into a candidate.
+                _episode(state, dict(formula_id=rules.OCONF0034_13, snapshot=record))
+    # Two latest distinct snapshots per exact
     # target preserve the current+previous test while keeping stationary
     # 24h captures bounded. Different target prices retain their own evidence.
     keep, seen = [], {}
@@ -636,6 +657,7 @@ def _confirmation_history(records):
             result.append(row)
             continue
         snapshot = _base(row[0], row[1], 'SHORT', row[2], row[3])
+        snapshot['valid_until_ms'] = row[4]
         for name, value in (('confirmation_type', 'MP'), ('confirmation_confirmed', True), ('target_price', row[5])):
             _field(snapshot, name, value, observed=row[6], expires=row[7])
         result.append(snapshot)
@@ -673,9 +695,11 @@ def _episode(state, candidate):
         # An out-of-order late commit stays historical evidence, never rewinds
         # an already advanced operational episode or reopens its old target.
         return previous['identity'], True
-    gap = rules.EPISODE_GAP_MS if formula in (rules.CT009, rules.XRP_LIQUIDITY_INVERSE) else None
+    gap = (rules.EPISODE_GAP_MS
+           if formula in (rules.CT009, rules.XRP_LIQUIDITY_INVERSE, rules.OCONF0034_13) else None)
+    tolerance = 1e-12 if formula == rules.OCONF0034_13 else 0
     if previous and rules.target_episode_continues(previous['targets'], target,
-            previous['last_seen_ms'], snapshot['observed_at_ms'], gap):
+            previous['last_seen_ms'], snapshot['observed_at_ms'], gap, ratio_tolerance=tolerance):
         previous['targets'] = [str(min(previous['targets'] + [target], key=lambda x: Decimal(str(x)))),
                                str(max(previous['targets'] + [target], key=lambda x: Decimal(str(x))))]
         previous['last_seen_ms'] = snapshot['observed_at_ms']
