@@ -133,12 +133,11 @@ class HadarVenue:
                 snapshot['position_quantity'], signed=True):
             raise HadarDispatchError('HADAR_LANE_CHANGED_BEFORE_TRANSPORT')
 
-    def send(self, request, *, admission):
+    def send(self, request):
         proposal = request['proposal']
         token = uuid4().hex
         entry = proposal['operation'] == 'ENTRY'
         try:
-            admission.validate(request)
             self.owner.verify()
             state = self.store.load()
             if state['requests'].get(request['request_id']) != request:
@@ -151,6 +150,8 @@ class HadarVenue:
                 raise HadarDispatchError('HADAR_REQUEST_TOO_LARGE')
             permit = self.budget.acquire('/exchange', dict(action=payload['action']),
                 priority='background' if entry else 'protection')
+            admission = wire.TransportAdmission(proposal, permit)
+            admission.bind(request)
             current = self.store.load()
             if (current['revision'] != state['revision'] + 1
                     or current['requests'][request['request_id']].get('hadar_signature_claim') != token):
@@ -160,7 +161,6 @@ class HadarVenue:
                 raise HadarDispatchError('HADAR_ENTRY_AUTHORITY_NOT_CURRENT')
             self.owner.verify()
             admission.consume(request)
-            permit.check()
             if self.now() >= payload['expiresAfter']:
                 raise HadarDispatchError('HADAR_DURABLE_REQUEST_EXPIRED')
         except (ValueError, TypeError, KeyError) as exc:
@@ -202,6 +202,10 @@ class HadarExecutionRuntime(IsolatedExecutionRuntime):
                 result['status'] = 'HADAR_ATTEMPT_RECORDED_AWAITING_OBSERVATION'
             return {**{key: result[key] for key in ('status', 'operation') if key in result},
                     'mode': 'hadar_mainnet', 'real_exchange_requests_sent': self.venue.sent}
+
+    def _transport_admission(self, request, *, decision_at_ms, deadline_ms):
+        # The live venue binds the PostgreSQL budget permit after preparation.
+        return None
 
     def _certified_current(self, current, request, certificate):
         return current == request or (isinstance(certificate, HadarUnsent)

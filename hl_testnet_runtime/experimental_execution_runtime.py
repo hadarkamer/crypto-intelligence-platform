@@ -949,6 +949,12 @@ class IsolatedExecutionRuntime:
     def _reconcile_rejections(self, state, context, now):
         """A venue with definitive rejection observations may settle them here."""
 
+    def _transport_admission(self, request, *, decision_at_ms, deadline_ms):
+        permit = _Permit(self.venue.now, decision_at_ms, deadline_ms=deadline_ms)
+        admission = wire.TransportAdmission(request['proposal'], permit)
+        admission.bind(request)
+        return admission
+
     def run_once(self, *, entries_enabled=True):
         """One observed cycle; entry halt never disables existing protection."""
         history_ok=self._compact_history()
@@ -999,8 +1005,7 @@ class IsolatedExecutionRuntime:
         if not self.store.mutate(final_check):
             return dict(status='CANCELED_BEFORE_TRANSPORT',**readiness())
         deadline = contract.moment_ms(request['proposal']['source_expires_at']) if scoped_entry else None
-        admission=wire.TransportAdmission(request['proposal'], _Permit(self.venue.now, now, deadline_ms=deadline))
-        admission.bind(request)
+        admission = self._transport_admission(request, decision_at_ms=now, deadline_ms=deadline)
         try:
             reply=wire.send_admitted(self.venue,request,admission)
         except Exception as exc:

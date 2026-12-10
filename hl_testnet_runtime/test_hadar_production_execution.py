@@ -1,5 +1,6 @@
 """Production intake, wire transport and reconciliation against a simulated venue."""
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
@@ -26,6 +27,7 @@ from .experimental_source_archive import ReadOnlySourceArchive
 from .hadar_release_state import HadarTradingState
 from .request_budget import Budget, TICKETS
 from .test_hadar_release import ADDRESS, CI, DeliveryPostgresFixture, FENCE, KEY, RawVenue, SOURCE_TIME
+from .test_hype_watch_execution import hype_alert
 
 MOCK_KEY = 'ae' * 32
 
@@ -202,6 +204,97 @@ class ProductionPathTests(DeliveryPostgresFixture):
     def live_exits(self):
         return {row['order']['orderType']: row['order'] for row in self.venue.book.values()
                 if row['status'] == 'open' and row['order']['reduceOnly']}
+
+    def late_hype_signal(self, cycle):
+        reference = SOURCE_TIME + 60_000
+        signal = hype_alert(reference=reference, approved=reference + 50_128, cycle=cycle)
+        self.venue.now_ms = reference + 52_260
+        self.publish(signal)
+        self.assertEqual(self.http.tick()['delivered'], 1)
+        deadline = contract.moment_ms(signal['expires_at'])
+        self.venue.now_ms = deadline - 4_448
+        return signal, deadline
+
+    def test_hype_enters_once_after_slow_final_read_within_original_window(self):
+        signal, deadline = self.late_hype_signal('slow-final-read')
+        collect = self.service.worker.venue.collect
+
+        def delayed_final_read(state):
+            if any(r['phase'] == 'OUTCOME_UNKNOWN' for r in state['requests'].values()):
+                self.venue.now_ms += 3_600
+            return collect(state)
+
+        with patch.object(self.service.worker.venue, 'collect', side_effect=delayed_final_read):
+            result = self.service.tick()
+
+        self.assertEqual(result.get('operation'), 'ENTRY', result)
+        self.assertEqual(self.deliver_direct(signal)['status'], 'DUPLICATE')
+        self.assertEqual(len(self.venue.sent), 1)
+        sent = self.venue.sent[0]
+        self.assertEqual(sent['at'], deadline - 846)
+        self.assertEqual(sent['expires'], deadline)
+        self.assertEqual(sent['action']['orders'][0]['t'], {'limit': {'tif': 'Ioc'}})
+
+    def test_hype_does_not_send_when_original_window_closes_after_budget_admission(self):
+        signal, deadline = self.late_hype_signal('expires-during-transport')
+        acquire = self.service.worker.venue.budget.acquire
+
+        def reach_source_deadline(path, body, **kwargs):
+            permit = acquire(path, body, **kwargs)
+            if path == '/exchange':
+                self.venue.now_ms = deadline
+            return permit
+
+        with patch.object(self.service.worker.venue.budget, 'acquire', side_effect=reach_source_deadline):
+            self.assertEqual(self.service.tick()['status'], 'CANCELED_BEFORE_TRANSPORT')
+        state = self.store.load()
+        request, = state['requests'].values()
+        self.assertEqual(request['proposal']['source_expires_at'], signal['expires_at'])
+        self.assertEqual(request['unsent_reason'], 'HADAR_ENTRY_AUTHORITY_NOT_CURRENT')
+        self.assertTrue(request['certified_unsent'])
+        self.assertFalse(self.venue.sent)
+
+    def test_slow_protection_reads_keep_both_exits_working_while_entries_are_disabled(self):
+        signal = self.publish_next()
+        self.assertEqual(self.service.tick().get('operation'), 'ENTRY')
+        self.venue.fill(100, '1')
+        self.env[release.ENTRY_ENV] = 'false'
+        self.advance_past_budget_window()
+        check_lane = self.service.worker.venue._check_live_lane
+
+        def delayed_protection_read(state, proposal):
+            self.assertNotEqual(proposal['operation'], 'ENTRY')
+            check_lane(state, proposal)
+            self.venue.now_ms += 1_400
+
+        with patch.object(self.service.worker.venue, '_check_live_lane', side_effect=delayed_protection_read):
+            first, second, _ = self.settle(3)
+
+        self.assertEqual(first.get('operation'), 'CREATE_EXIT', first)
+        self.assertEqual(second.get('operation'), 'CREATE_EXIT', second)
+        self.assertEqual(len(self.venue.sent), 3)
+        exits = self.live_exits()
+        self.assertEqual({name: row['sz'] for name, row in exits.items()},
+                         {'Stop Market': '1', 'Take Profit Limit': '1'})
+        trade = self.store.load()['trades'][signal['occurrence_id']]
+        self.assertEqual(trade['executed_quantities']['entry_filled'], '1')
+        self.assertEqual(trade['executed_quantities']['position_open'], '1')
+        self.assertTrue(all(trade['orders'][str(row['oid'])]['status'] == 'OPEN' for row in exits.values()))
+
+    def test_expired_exchange_budget_permit_is_definitely_unsent(self):
+        self.publish_next()
+        acquire = self.service.worker.venue.budget.acquire
+
+        def expired_exchange_permit(path, body, **kwargs):
+            permit = acquire(path, body, **kwargs)
+            return replace(permit, _deadline_ns=0) if path == '/exchange' else permit
+
+        with patch.object(self.service.worker.venue.budget, 'acquire', side_effect=expired_exchange_permit):
+            self.assertEqual(self.service.tick()['status'], 'CANCELED_BEFORE_TRANSPORT')
+        request, = self.store.load()['requests'].values()
+        self.assertTrue(request['certified_unsent'])
+        self.assertTrue(request.get('hadar_signature_claim'))
+        self.assertFalse(self.venue.sent)
 
     def long_signal(self, symbol):
         rule = next(rule for _, rule, coin, _ in HADAR_SUPPORTED_LONGS if coin == symbol)
