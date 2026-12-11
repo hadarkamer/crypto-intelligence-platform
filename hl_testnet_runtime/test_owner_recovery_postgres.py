@@ -9,6 +9,7 @@ import psycopg
 from . import experimental_live_startup as startup
 from . import test_recovery_isolation_postgres as fixtures
 from . import test_xrp_sol_dispatch_isolation as safety_fixtures
+from .experimental_execution_runtime import _source_active
 from .experimental_live_provider import LiveEvidenceProvider
 from .experimental_runtime_owner import LOCK, OwnerError, ProcessLease
 from .postgres_journal import JournalError
@@ -43,6 +44,10 @@ class OwnerRecoveryPostgresTests(unittest.TestCase):
                     lookup_reader=fx.raw.lookup, safety_provider=None)
                 fx.reconnect()
             self.real_safety()
+            # This fixture represents a completed legacy handover. Other
+            # suites can leave unrelated legacy rows in the same CI database.
+            self.legacy.for_account = Mock(return_value=[])
+            self.legacy.entry_blocker = Mock(return_value=None)
             service = fx.service
             service.feed, service.supervisor = self.feed, self.supervisor
             # Drive the primary ticks explicitly to control fill and expiry
@@ -81,6 +86,7 @@ class OwnerRecoveryPostgresTests(unittest.TestCase):
         expired = self.signal('xrp_liquidity_inverse',
             approved_ms=fx.oracle.now() - contract.LEASE_MS + 1000)
         fx.seed(expired)
+        self.assertTrue(_source_active(fx.store.load()['sources'][expired['occurrence_id']], fx.oracle.now()))
         fx.oracle.t = contract.moment_ms(expired['expires_at']) + 1
 
         maintenance_db = psycopg.conninfo.make_conninfo(fixtures.CI, dbname='postgres', sslmode='disable')
