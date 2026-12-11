@@ -15,15 +15,19 @@ not presented as automatically observed process evidence.
 """
 from copy import deepcopy
 import json
+import logging
 import os
 import threading
+import time
 
 from . import card_lifecycle as life
 from . import experimental_live_release as releases
 from .experimental_execution_dispatch import BoundaryError
+from .two_account_execution import SERVICE as EXECUTION_SERVICE_ID
 
 HANDOVER = releases.HANDOVER
 RECEIPT = 'experimental_startup_handover_v1'
+log = logging.getLogger(__name__)
 # These failures provide no contradictory ownership/fill facts. Every other
 # historical reconciliation error retains its fence until explicitly resolved.
 COLD_HISTORY_RETRY_ERRORS = frozenset(('HISTORY_GAP_REQUIRES_REVIEW',
@@ -161,6 +165,9 @@ class HandoverCoordinator:
         self._candidate_join_pending = False
         self.owner_lease = owner_lease
         self._lease_acquired = False
+        self._recover_owner = env.get('RENDER_SERVICE_ID') == EXECUTION_SERVICE_ID
+        self._resume_experimental = False
+        self._lease_lost_at = None
         if owner_lease is None and legacy_owner is None and service_factory is None:
             from .postgres_journal import PostgresJournal
             from .experimental_runtime_owner import ProcessLease
@@ -238,15 +245,56 @@ class HandoverCoordinator:
             self._active = True
         self.status = ('EXPERIMENTAL_OWNER_RUNNING' if self.service.startup_entries_allowed
                        else 'PROTECTION_RUNNING_PREDECESSOR_ATTESTATION_REQUIRED')
+        if self._lease_lost_at is not None:
+            log.warning('EXPERIMENTAL_OWNER_RESTARTED elapsed_seconds=%.3f',
+                        time.monotonic() - self._lease_lost_at)
+            self._lease_lost_at = None
+
+    def _replace_lost_owner(self):
+        # Lost leases remain fenced for any callbacks made by the old service.
+        # Recreate its providers and feeds only after all old workers have joined.
+        if self._lease_lost_at is None:
+            self._lease_lost_at = time.monotonic()
+            log.warning('EXPERIMENTAL_OWNER_LOST')
+        self._resume_experimental = self._resume_experimental or self._active
+        self._active = False
+        if self.service is not None and self.service.stop() is not True:
+            self.status = 'CANDIDATE_SHUTDOWN_STILL_PENDING'
+            return False
+        self.service = None
+        self._candidate_join_pending = False
+        if self._legacy_started or self._legacy_join_pending:
+            if not self.legacy.stop_and_join():
+                self.status = 'LEGACY_SHUTDOWN_STILL_PENDING'
+                return False
+            self._legacy_join_pending = False
+            self._legacy_started = False
+        self.owner_lease = self.owner_lease.replacement()
+        self._lease_acquired = False
+        if isinstance(self.legacy, LegacyOwner):
+            self.legacy.owner_lease = self.owner_lease
+        return True
 
     def pass_once(self):
         if not self._cycle.acquire(blocking=False):
             return dict(status='HANDOVER_CYCLE_ALREADY_RUNNING')
         try:
-            if self._active or self._stop.is_set():
+            if self._stop.is_set():
                 return self.health()
+            if self._active:
+                if not self._recover_owner or self.owner_lease is None:
+                    return self.health()
+                try:
+                    # Idle inventory reuse can skip runtime ownership checks.
+                    self.owner_lease.verify()
+                    return self.health()
+                except Exception:
+                    self.status = 'PROCESS_OWNERSHIP_UNAVAILABLE'
             if self.owner_lease is not None:
                 try:
+                    if self._recover_owner and self.owner_lease.health()['status'] == 'LOST':
+                        if not self._replace_lost_owner() or self._stop.is_set():
+                            return self.health()
                     if not self._lease_acquired:
                         self.owner_lease.acquire()
                         self._lease_acquired = True
@@ -275,6 +323,9 @@ class HandoverCoordinator:
                     if self._stop.is_set():
                         self.status = 'SHUTDOWN_REQUESTED'
                         return self.health()
+                    if self._resume_experimental:
+                        self.status = 'EXPERIMENTAL_OWNER_RECONCILIATION_REQUIRED'
+                        return self.health()
                     self._retain_legacy()
                     self.status = 'LEGACY_RETAINED_CANDIDATE_UNAVAILABLE'
                     return self.health()
@@ -292,6 +343,8 @@ class HandoverCoordinator:
                         self._legacy_started = False
                     self._activate()
                     return self.health()
+                if self._resume_experimental:
+                    raise BoundaryError('HANDOVER_RECEIPT_REQUIRED_TO_RESUME')
                 self._retain_legacy()
                 fingerprint = self._fingerprint()
                 # Old candidate execution without a matching receipt needs
@@ -338,6 +391,9 @@ class HandoverCoordinator:
                             self.status = 'CANDIDATE_SHUTDOWN_STILL_PENDING'
                             return self.health()
                         self.service = None
+                    if self._resume_experimental:
+                        self.status = 'EXPERIMENTAL_OWNER_RECONCILIATION_REQUIRED'
+                        return self.health()
                     self._retain_legacy()
                 self.status = 'LEGACY_PROTECTION_RETAINED_HANDOVER_PENDING'
             return self.health()
@@ -345,7 +401,7 @@ class HandoverCoordinator:
             self._cycle.release()
 
     def _run(self):
-        while not self._stop.is_set() and not self._active:
+        while not self._stop.is_set() and (self._recover_owner or not self._active):
             try:
                 self.pass_once()
             except Exception:

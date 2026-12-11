@@ -129,6 +129,16 @@ class ProcessLease:
                 self._lost()
             return True
 
+    def replacement(self):
+        """Build a new lease after the coordinator has joined the old workers."""
+        self._same_process()
+        with self._mutex:
+            if self._status != 'LOST':
+                raise OwnerError('EXPERIMENTAL_OWNER_REPLACEMENT_REFUSED')
+            if self.journal._ci:
+                return self.for_ci(self.journal)
+            return ProcessLease(self.journal)
+
     def release(self):
         """Release only after worker shutdown; ambiguity is never a success."""
         if os.getpid() != self._pid:
