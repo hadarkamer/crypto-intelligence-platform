@@ -60,7 +60,8 @@ def configuration(env):
             endpoint=env.get('EXPERIMENTAL_EXECUTION_FORWARD_ENDPOINT', ''),
             allowed_hosts=tuple(hosts),
             secret=env.get('EXPERIMENTAL_EXECUTION_FORWARD_SECRET', ''),
-            fence=fence, mode=mode).validate()
+            fence=fence, mode=mode,
+            r2732_source_key=env.get(bridge.R2732_SOURCE_KEY_ENV, '')).validate()
         return Configuration(cfg, tuple(sorted(scopes)))
     except (ValueError, TypeError, AttributeError, OverflowError):
         # Never include URLs, credentials, environment values or parsed input
@@ -135,7 +136,8 @@ class Forwarder:
 
     def source_committed(self, source_key):
         if (self.config and self.config.transport.mode == transport.APPROVED_MODE
-                and source_key in bridge.approved_source_keys(self.config.scopes)):
+                and source_key in bridge.approved_source_keys(self.config.scopes,
+                    r2732_source_key=self.config.transport.r2732_source_key)):
             self.wake.set()
 
 

@@ -1,0 +1,86 @@
+"""Exercise the R2732 route without connecting to any configured service."""
+from contextlib import nullcontext
+from dataclasses import replace
+from datetime import datetime, timezone
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import approved_alert_contract as contract
+from approved_alert_fixtures import formula_alert
+from approved_alert_outbox import ReadBatch
+import experimental_execution_bridge as bridge
+import experimental_execution_forwarder as forwarder
+import experimental_execution_transport as transport
+import selected_six_formula_signal as rules
+import selected_six_formula_signal_selftest as fixtures
+import selected_six_formula_store as selected_store
+from xrp_r2732_experimental_store import key_for
+
+SCOPE = 'a' * 64
+LEGACY_SCOPE = 'general-watch:' + SCOPE
+LEGACY_KEY = key_for(LEGACY_SCOPE)
+ACTIVE_KEY = key_for('general-watch:' + 'b' * 64)
+
+
+def liquidity_inverse():
+    now = fixtures.AT + 70_000
+    decision = rules.evaluate_xrp_liquidity_inverse(fixtures.make_inverse(), now)['decision']
+    return selected_store.envelope(decision, dict(cycle_id='regression', episode_key='xrp', timeframe='3d'), now)
+
+
+class R2732RouteTests(unittest.TestCase):
+    def test_explicit_key_wakes_sender_without_replacing_shared_subscription(self):
+        config = transport.Config('https://isolated.invalid' + transport.PATH,
+            ('isolated.invalid',), 'c' * 64, datetime(2026, 1, 1, tzinfo=timezone.utc),
+            transport.APPROVED_MODE, ACTIVE_KEY)
+        worker = forwarder.Forwarder(forwarder.Configuration(config.validate(), (SCOPE,)))
+        worker.source_committed(ACTIVE_KEY)
+        self.assertTrue(worker.wake.is_set())
+        worker.wake.clear()
+        worker.source_committed(selected_store.key_for(LEGACY_SCOPE))
+        self.assertTrue(worker.wake.is_set())
+        worker.wake.clear()
+        worker.source_committed(key_for('unapproved-subscription'))
+        self.assertFalse(worker.wake.is_set())
+        for invalid in (replace(config, r2732_source_key='a' * 64),
+                        replace(config, mode=transport.MODE)):
+            with self.assertRaisesRegex(transport.TransportError, 'TRANSPORT_R2732_SOURCE_KEY'):
+                invalid.validate()
+
+    def test_reader_limits_new_key_to_r2732_and_preserves_legacy_cancels_and_inverse(self):
+        active = formula_alert('r2732')
+        approved = contract.moment_ms(active['approved_at'])
+        old = formula_alert('r2732', approved_ms=approved - 900_000)
+        cancel = formula_alert('r2732', approved_ms=approved - 1_800_000)
+        cancel.update(kind='CANCEL', source_state='CANCELED', cancel_reason='SOURCE_OBSERVATION_ENDED',
+            source_as_of=active['approved_at'], source_sequence=approved * 10 + contract.RANK['CANCEL'])
+        contract.validate(cancel)
+        inverse = liquidity_inverse()
+        other_key = selected_store.key_for(LEGACY_SCOPE)
+        rows = {ACTIVE_KEY: [active, inverse], LEGACY_KEY: [old, cancel], other_key: [inverse]}
+        env = {'EXPERIMENTAL_EXECUTION_BRIDGE_MODE': bridge.APPROVED_MODE,
+               bridge.R2732_SOURCE_KEY_ENV: ACTIVE_KEY}
+
+        def read(_conn, keys, *, isolate):
+            self.assertTrue(isolate)
+            batch = ReadBatch()
+            batch.extend(rows.get(keys[0], []))
+            return batch
+
+        conn = SimpleNamespace()
+        with patch.object(bridge, '_approved_connect', return_value=nullcontext(conn)), \
+                patch('approved_alert_outbox.read', side_effect=read), \
+                patch('approved_alert_outbox.acknowledge') as ack:
+            records = bridge.read_approved([SCOPE], datetime(2026, 1, 1, tzinfo=timezone.utc), env=env)
+            self.assertCountEqual(records, [active, inverse, cancel])
+            bridge.acknowledge_approved([SCOPE], active, env=env)
+            ack.assert_called_with(conn, [ACTIVE_KEY], active)
+            bridge.acknowledge_approved([SCOPE], inverse, env=env)
+            ack.assert_called_with(conn, bridge.approved_source_keys([SCOPE]), inverse)
+            bridge.acknowledge_approved([SCOPE], cancel, env=env)
+            self.assertIn(LEGACY_KEY, ack.call_args.args[1])
+
+
+if __name__ == '__main__':
+    unittest.main()

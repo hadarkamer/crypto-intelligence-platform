@@ -68,6 +68,7 @@ class Config:
     secret: str = field(repr=False)
     fence: datetime
     mode: str = ''
+    r2732_source_key: str = ''
 
     def validate(self):
         _require(self.mode in (MODE, APPROVED_MODE), 'TRANSPORT_DISABLED')
@@ -75,6 +76,11 @@ class Config:
         _require(isinstance(self.secret, str) and contract.HEX.fullmatch(self.secret), 'TRANSPORT_SECRET_CONFIG')
         _require(isinstance(self.fence, datetime), 'TRANSPORT_FENCE_CONFIG')
         contract.moment_ms(self.fence.isoformat())
+        if self.r2732_source_key:
+            prefix = bridge.R2732_SOURCE_PREFIX
+            _require(self.mode == APPROVED_MODE and isinstance(self.r2732_source_key, str)
+                and self.r2732_source_key.startswith(prefix)
+                and contract.HEX.fullmatch(self.r2732_source_key[len(prefix):]), 'TRANSPORT_R2732_SOURCE_KEY')
         return self
 
 
@@ -201,6 +207,8 @@ class Sender:
         approved_mode = config.mode == APPROVED_MODE
         read = reader or (bridge.read_approved if approved_mode else bridge.read_experimental)
         source_env = {'EXPERIMENTAL_EXECUTION_BRIDGE_MODE': bridge.APPROVED_MODE if approved_mode else bridge.MODE}
+        if config.r2732_source_key:
+            source_env[bridge.R2732_SOURCE_KEY_ENV] = config.r2732_source_key
         source_ok, source_errors, refreshed, blocked = True, 0, set(), set()
         try:
             kwargs = dict(now=now, env=source_env,
