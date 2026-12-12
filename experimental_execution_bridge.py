@@ -19,6 +19,8 @@ MODE = 'experimental_testnet_bridge_v1'
 APPROVED_MODE = 'experimental_approved_alert_bridge_v2'
 EVIDENCE_VERSION = 'prospective-maxpain-execution-evidence-v1'
 MAX_SOURCE_BYTES = 1024 * 1024
+R2732_SOURCE_PREFIX = 'xrp-r2732-weekdays-lock-cap1-v1:'
+R2732_SOURCE_KEY_ENV = 'EXPERIMENTAL_EXECUTION_FORWARD_R2732_SOURCE_KEY'
 
 
 def enabled(env=None):
@@ -29,7 +31,7 @@ def approved_enabled(env=None):
     return (os.environ if env is None else env).get('EXPERIMENTAL_EXECUTION_BRIDGE_MODE') == APPROVED_MODE
 
 
-def approved_source_keys(scopes):
+def approved_source_keys(scopes, *, r2732_source_key=''):
     import approved_alert_contract as approved
     keys = []
     for scope in sorted(scopes):
@@ -44,6 +46,10 @@ def approved_source_keys(scopes):
         for rule, spec in approved.SPECS.items():
             source_scope = subscription if spec[0] == 'SOL' else subscription + ':' + rule
             keys.append('sol-proximity-notification-store-v1:' + hashlib.sha256(source_scope.encode()).hexdigest())
+    # Keep the configured keys readable for cancellations of previously
+    # delivered occurrences. The override grants new admission to R2732 only.
+    if r2732_source_key and r2732_source_key not in keys:
+        keys.insert(0, r2732_source_key)
     return keys
 
 
@@ -74,7 +80,8 @@ def read_approved(scopes, fence, *, now=None, env=None, connect=None, deadline_m
     import approved_alert_contract as approved
     import approved_alert_outbox as outbox
     clock = clock or time.monotonic
-    keys = approved_source_keys(scopes)
+    r2732_source_key = (os.environ if env is None else env).get(R2732_SOURCE_KEY_ENV, '')
+    keys = approved_source_keys(scopes, r2732_source_key=r2732_source_key)
     if keys:
         source_offset %= len(keys)
         keys = keys[source_offset:] + keys[:source_offset]
@@ -88,7 +95,14 @@ def read_approved(scopes, fence, *, now=None, env=None, connect=None, deadline_m
                 result.source_errors += 1
                 break
             batch = outbox.read(conn, [key], isolate=True)
-            values.extend(batch)
+            for value in batch:
+                if r2732_source_key:
+                    is_r2732 = value['family'] == 'r2732'  # Validated exact rule, symbol and side.
+                    if key == r2732_source_key and not is_r2732:
+                        continue
+                    if is_r2732 and key != r2732_source_key and value['kind'] != 'CANCEL':
+                        continue
+                values.append(value)
             result.blocked_occurrences.update(batch.blocked_occurrences)
             result.source_errors += batch.source_errors
             result.next_source_offset = (source_offset + index + 1) % len(keys)
@@ -119,8 +133,15 @@ def acknowledge_approved(scopes, value, *, env=None, connect=None):
     import approved_alert_contract as approved
     import approved_alert_outbox as outbox
     approved.validate(value)
+    r2732_source_key = (os.environ if env is None else env).get(R2732_SOURCE_KEY_ENV, '')
+    keys = approved_source_keys(scopes, r2732_source_key=r2732_source_key)
+    if r2732_source_key:
+        if value['family'] != 'r2732':
+            keys.remove(r2732_source_key)
+        elif value['kind'] != 'CANCEL':
+            keys = [r2732_source_key]
     with _approved_connect(connect, read_only=False) as conn:
-        outbox.acknowledge(conn, approved_source_keys(scopes), value)
+        outbox.acknowledge(conn, keys, value)
     return True
 
 
