@@ -238,6 +238,12 @@ def synchronize(conn, scope, state, now_ms, *, cancellations_only=False):
                                           cancellations_only=cancellations_only)
 
 
+def pending_outbox_positions(conn, scope):
+    rows = conn.execute('SELECT source_position_id FROM approved_alert_execution_outbox_mainnet '
+        'WHERE source_key=%s AND NOT canceled AND payload_json IS NOT NULL', (key_for(scope),)).fetchall()
+    return {row['source_position_id'] for row in rows}
+
+
 def approve(conn, scope, decision, metadata, now_ms):
     initialize(conn, scope, now_ms)
     state = load(conn, scope, locked=True)

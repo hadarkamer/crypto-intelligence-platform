@@ -1,23 +1,49 @@
 -- Apply explicitly on the collector database after 058. Pass the full keys
--- as the psql variables active_watch_source_key and r2732_source_key.
+-- as active_watch_source_key, legacy_watch_source_key and r2732_source_key.
 \set ON_ERROR_STOP on
 BEGIN;
 SET LOCAL lock_timeout = '2s';
 SELECT set_config('hadar_alert_delivery.active_watch_source_key', :'active_watch_source_key', true) AS watch_key,
+       set_config('hadar_alert_delivery.legacy_watch_source_key', :'legacy_watch_source_key', true) AS legacy_key,
        set_config('hadar_alert_delivery.r2732_source_key', :'r2732_source_key', true) AS r2732_key
 \gset
 
 DO $migration$
 DECLARE
     watch_key text := current_setting('hadar_alert_delivery.active_watch_source_key');
+    legacy_key text := current_setting('hadar_alert_delivery.legacy_watch_source_key');
     r2732_key text := current_setting('hadar_alert_delivery.r2732_source_key');
+    active_state jsonb;
+    consumed_waves jsonb;
+    merged_state jsonb;
 BEGIN
-    IF watch_key !~ '^selected-six-approved-source-v1:[0-9a-f]{64}$' THEN
-        RAISE EXCEPTION 'Expected a full selected-formula source key';
+    IF watch_key !~ '^selected-six-approved-source-v1:[0-9a-f]{64}$'
+       OR legacy_key !~ '^selected-six-approved-source-v1:[0-9a-f]{64}$'
+       OR watch_key = legacy_key THEN
+        RAISE EXCEPTION 'Expected distinct full Watch source keys';
     END IF;
     IF r2732_key !~ '^xrp-r2732-weekdays-lock-cap1-v1:[0-9a-f]{64}$'
        OR NOT EXISTS (SELECT 1 FROM hadar_alert_delivery.source_scope WHERE source_key = r2732_key) THEN
         RAISE EXCEPTION 'Expected the existing dedicated R2732 source key';
+    END IF;
+
+    -- A consumed HYPE wave remains consumed across the Watch handover. Only
+    -- copy outcomes, leaving candidate receipts, intents and outbox rows intact.
+    SELECT value::jsonb INTO STRICT active_state FROM public.bot_settings WHERE key = watch_key FOR UPDATE;
+    SELECT jsonb_object_agg(e.key, e.value) INTO consumed_waves
+    FROM public.bot_settings b CROSS JOIN LATERAL jsonb_each(b.value::jsonb->'episodes') e
+    WHERE b.key = legacy_key AND starts_with(e.key, 'HYPE_WATCH_LIQ4050_24H_INVERSE:wave:')
+        AND (e.value->'approved' = 'true'::jsonb OR e.value->>'status' IN
+            ('UNKNOWN_BLOCKED', 'BEFORE_ACTIVATION', 'ORIGINAL_ENTRY_WINDOW_EXPIRED', 'CAPACITY_REJECTED'))
+        AND (active_state->'episodes'->e.key->'approved') IS DISTINCT FROM 'true'::jsonb;
+    IF consumed_waves IS NOT NULL THEN
+        merged_state := jsonb_set(active_state, '{episodes}', (active_state->'episodes') || consumed_waves);
+        IF merged_state IS DISTINCT FROM active_state THEN
+            IF octet_length(merged_state::text) > 1048576 THEN
+                RAISE EXCEPTION 'Watch source state is too large for the handover';
+            END IF;
+            UPDATE public.bot_settings SET value = merged_state::text WHERE key = watch_key;
+        END IF;
     END IF;
 
     INSERT INTO hadar_alert_delivery.source_scope VALUES (watch_key)

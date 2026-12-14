@@ -14,6 +14,7 @@ import experimental_execution_forwarder as forwarder
 import experimental_execution_transport as transport
 import selected_six_formula_signal as rules
 import selected_six_formula_signal_selftest as fixtures
+import selected_six_formula_source as selected_source
 import selected_six_formula_store as selected_store
 from xrp_r2732_experimental_store import key_for
 
@@ -134,6 +135,50 @@ class ActiveWatchRouteTests(unittest.TestCase):
             bridge.acknowledge_approved([SCOPE], canceled, env=env)
             self.assertIn(old_selected_key, ack.call_args.args[1])
             self.assertNotIn(ACTIVE_KEY, ack.call_args.args[1])
+
+
+class LegacyWatchCancellationTests(unittest.TestCase):
+    def test_quiet_scope_never_loads_saves_or_synchronizes_state(self):
+        with patch.object(selected_store, 'pending_outbox_positions', return_value=set()), \
+                patch.object(selected_store, 'load') as load, \
+                patch.object(selected_store, 'save') as save, \
+                patch.object(selected_store, 'synchronize') as sync:
+            self.assertEqual(selected_source._advance_legacy_cancellations(None, LEGACY_SCOPE, fixtures.AT),
+                             ((), False))
+            for call in (load, save, sync):
+                call.assert_not_called()
+
+    def test_retained_xrp_only_synchronizes_when_its_original_entry_is_canceled(self):
+        for cause in ('target', 'expiry'):
+            with self.subTest(cause=cause):
+                at = fixtures.AT + 70_000
+                state = selected_store._initial(fixtures.AT - 1)
+                d = rules.evaluate_xrp_liquidity_inverse(fixtures.make_inverse(), at)['decision']
+                approval = selected_store.approve_state(state, d,
+                    dict(cycle_id='legacy', episode_key='xrp', timeframe='3d'), at)['envelope']
+                p = state['active'][0]
+                with patch.object(selected_store, 'pending_outbox_positions', return_value={p['position_id']}), \
+                        patch.object(selected_store, 'load', return_value=state), \
+                        patch.object(selected_store, 'save') as save, \
+                        patch.object(selected_store, 'synchronize', return_value=True) as sync:
+                    pending, changed = selected_source._advance_legacy_cancellations(None, LEGACY_SCOPE, at)
+                    self.assertEqual(pending, [p])
+                    self.assertFalse(changed)
+                    save.assert_not_called()
+                    sync.assert_not_called()
+                    now = p['pending_expires_ms'] if cause == 'expiry' else at
+                    rows = () if cause == 'expiry' else [(at // 60_000 * 60_000, 100, 100, 80, 80)]
+                    pending, changed = selected_source._advance_legacy_cancellations(
+                        None, LEGACY_SCOPE, now, symbol='XRP', rows=rows)
+                    self.assertEqual(pending, [])
+                    self.assertTrue(changed)
+                    save.assert_called_once_with(None, LEGACY_SCOPE, state)
+                    sync.assert_called_once_with(None, LEGACY_SCOPE, state, now, cancellations_only=True)
+                    canceled = state['intents'][0]['payload']
+                    self.assertEqual(canceled['cancel_reason'], 'PENDING_ENTRY_EXPIRED' if cause == 'expiry'
+                                     else 'ORIGINAL_TARGET_OBSERVED_CANCEL_REMAINDER')
+                    for key in ('occurrence_id', 'expires_at'):
+                        self.assertEqual(canceled[key], approval[key])
 
 
 if __name__ == '__main__':

@@ -123,7 +123,7 @@ class Forwarder:
                 # no extra scheduler, parallel loop or catch-up burst exists.
                 try:
                     source_report = self.advance_selected_source()
-                    if source_report.get('approved'):
+                    if source_report.get('outbox_changed'):
                         self.wake.set()
                 except Exception:
                     pass
