@@ -534,7 +534,10 @@ def read_hype_watch(conn, state, now_ms):
     prune_hype_waves(conn,state,now_ms)
     consumed_waves = [v['identity'] for k,v in state['episodes'].items()
                       if k.startswith(rules.HYPE_WATCH_INVERSE + ':wave:')]
-    rows = conn.execute('''WITH current_waves AS (
+    # Resolve the recent waves first, then use the HYPE wave index for each
+    # full history. The lateral boundary keeps the wide history scan from
+    # being pulled up into a hash join over all stored measurements.
+    rows = conn.execute('''WITH current_waves AS MATERIALIZED (
         SELECT DISTINCT m.payload#>>'{membership,btc_parent_movement_id}' AS wave
         FROM research_watch_scan_tf_formula_samples f
         JOIN research_watch_scan_intakes i USING(consumer_version,snapshot_set_id)
@@ -575,21 +578,25 @@ def read_hype_watch(conn, state, now_ms):
                     WHERE r->>'timeframe'='24h')),
             'maxpain_slots',(SELECT COALESCE(jsonb_agg(s),'[]'::jsonb)
                 FROM jsonb_array_elements(o.maxpain_slots) s WHERE s->>'timeframe'='24h')) AS observation
-        FROM research_watch_scan_intakes i
-        JOIN research_watch_scan_measurements m USING(consumer_version,snapshot_set_id)
+        FROM current_waves w
+        CROSS JOIN LATERAL (
+            SELECT m.* FROM research_watch_scan_measurements m
+            WHERE m.consumer_version=%s AND m.measurement_version=%s AND m.symbol='HYPE'
+                AND m.payload#>>'{membership,btc_parent_movement_id}'=w.wave
+            OFFSET 0
+        ) m
+        JOIN research_watch_scan_intakes i USING(consumer_version,snapshot_set_id)
         LEFT JOIN research_watch_scan_tf_formula_samples f ON
             f.consumer_version=i.consumer_version AND f.snapshot_set_id=i.snapshot_set_id
             AND f.symbol=m.symbol AND f.evaluation_version=%s
         LEFT JOIN research_watch_scan_observations o ON
             o.consumer_version=i.consumer_version AND o.snapshot_set_id=i.snapshot_set_id AND o.symbol=m.symbol
-        WHERE i.consumer_version=%s AND m.measurement_version=%s AND m.symbol='HYPE'
-            AND i.usable_from_utc <= %s
-            AND m.payload#>>'{membership,btc_parent_movement_id}' IN (SELECT wave FROM current_waves)
+        WHERE i.usable_from_utc <= %s
         ORDER BY i.usable_from_utc,i.snapshot_set_id LIMIT %s''',
         (HYPE_CONSUMER,HYPE_MEASUREMENT,HYPE_EVALUATION,
          datetime.fromtimestamp((now_ms-SOURCE_WINDOW_MS)/1000,timezone.utc),
          datetime.fromtimestamp(now_ms/1000,timezone.utc),consumed_waves,HYPE_CANDIDATE_KEY,
-         HYPE_EVALUATION,HYPE_CONSUMER,HYPE_MEASUREMENT,
+         HYPE_CONSUMER,HYPE_MEASUREMENT,HYPE_EVALUATION,
          datetime.fromtimestamp(now_ms/1000,timezone.utc),MAX_HISTORY+1)).fetchall()
     if len(rows) > MAX_HISTORY:
         raise ValueError('HYPE full-wave capture exceeds existing finite bound')
@@ -665,7 +672,7 @@ def _episode(state, candidate):
         previous = state['episodes'].get(_episode_scope(candidate))
         if previous is None or previous['identity'] != wave:
             raise ValueError('HYPE candidate has no selected captured parent')
-        return wave, previous['approved']
+        return wave, previous['approved'] or previous.get('status', 'SELECTED') != 'SELECTED'
     key = _episode_scope(item=candidate)
     target = snapshot['inputs']['target_price']['value']
     previous = state['episodes'].get(key)
@@ -785,10 +792,10 @@ def evaluate_ready(state, rows, fetched_ms, *, conn=None, scope=None):
     return created
 
 
-def observe_cancellations(state, rows, now_ms):
+def observe_cancellations(state, rows, now_ms, *, positions=None):
     by_minute = {r[0]: r for r in rows if r[0] + MINUTE_MS <= now_ms}
     changed = 0
-    for position in list(state['active']):
+    for position in list(state['active'] if positions is None else positions):
         if position['pending_expires_ms'] is None:
             continue
         if now_ms >= position['pending_expires_ms']:
@@ -818,7 +825,31 @@ def observe_cancellations(state, rows, now_ms):
     return changed
 
 
-def tick(scopes, *, database_url=None, fetch=None, clock_ms=None, connect=None):
+def _advance_legacy_cancellations(conn, scope, now_ms, *, symbol=None, rows=()):
+    # A completed SFF handoff and an already-canceled outbox row need no work.
+    retained = store.pending_outbox_positions(conn, scope)
+    if not retained:
+        return (), False
+    state = store.load(conn, scope, locked=True)
+    if state is None:
+        return (), False
+    relevant = [p for p in state['active'] if p['position_id'] in retained
+                and (symbol is None or p['symbol'] == symbol)]
+    cursors = [p['checked_through_ms'] for p in relevant]
+    retired = sum(store.cancel_state(state, p['position_id'], 'FORMULA_NEW_ENTRIES_DISABLED', now_ms)
+                  for p in relevant if store.entry_policy_retired(p['rule_id']))
+    relevant = [p for p in relevant if p['status'] == 'APPROVED']
+    canceled = observe_cancellations(state, rows, now_ms, positions=relevant)
+    if retired or canceled or cursors != [p['checked_through_ms'] for p in relevant]:
+        store.save(conn, scope, state)
+    open_ids = {p['position_id'] for p in state['active'] if p['status'] == 'APPROVED'}
+    # Preserve an outbox-backed cancellation even if the original position
+    # is already in history or its source history has been compacted.
+    queued = bool(retained - open_ids) and store.synchronize(conn, scope, state, now_ms, cancellations_only=True)
+    return [p for p in relevant if p['status'] == 'APPROVED' and p['pending_expires_ms'] is not None], queued
+
+
+def tick(scopes, *, cancellation_scopes=(), database_url=None, fetch=None, clock_ms=None, connect=None):
     """At most one 1,000-minute shared price call; caller drains queue first.
 
     No database lock/transaction spans the provider call. A slow or unavailable
@@ -831,11 +862,23 @@ def tick(scopes, *, database_url=None, fetch=None, clock_ms=None, connect=None):
     clock_ms = clock_ms or (lambda: int(time.time()*1000))
     now = clock_ms()
     snapshots = {}
-    for scope in scopes:
+    legacy_pending = {}
+    outbox_changed = False
+    for scope in dict.fromkeys(cancellation_scopes):
+        if scope in scopes:
+            continue
         try:
             with connect(database_url) as conn:
-                store.initialize(conn, scope, now)
-                state = store.load(conn, scope, locked=True)
+                pending, queued = _advance_legacy_cancellations(conn, scope, now)
+            if pending:
+                legacy_pending[scope] = pending
+            outbox_changed |= queued
+        except Exception:
+            continue
+    for scope in dict.fromkeys(scopes):
+        try:
+            with connect(database_url) as conn:
+                state = store.initialize(conn, scope, now)
                 store.apply_entry_policy(state, now)
                 store.retire_acknowledged(conn, scope, state, now)
                 store.prune(state, now)
@@ -851,16 +894,19 @@ def tick(scopes, *, database_url=None, fetch=None, clock_ms=None, connect=None):
                     store.count(state, 'hype_source_errors')
                 observe_cancellations(state, [], now)
                 store.save(conn, scope, state)
-                store.synchronize(conn, scope, state, now)
-                snapshots[scope] = state
+                queued = store.synchronize(conn, scope, state, now)
+            snapshots[scope] = state
+            outbox_changed |= queued
         except Exception:
             # A local source/database failure never runs exchange recovery or
             # discards a previous decision, and does not stop another scope.
             continue
+    pending = [p for s in snapshots.values() for p in s['active'] if p['pending_expires_ms'] is not None]
+    pending.extend(p for positions in legacy_pending.values() for p in positions)
     symbols = sorted({x['snapshot']['symbol'] for s in snapshots.values() for x in s['candidates'].values()}
-        | {x['symbol'] for s in snapshots.values() for x in s['active'] if x['pending_expires_ms'] is not None})
+                     | {p['symbol'] for p in pending})
     if not symbols:
-        return dict(symbol=None, shared_price_reads=0, approved=0)
+        return dict(symbol=None, shared_price_reads=0, approved=0, outbox_changed=outbox_changed)
     symbol = symbols[_SYMBOL_OFFSET % len(symbols)]
     _SYMBOL_OFFSET += 1
     current = now // MINUTE_MS * MINUTE_MS
@@ -869,17 +915,17 @@ def tick(scopes, *, database_url=None, fetch=None, clock_ms=None, connect=None):
         for item in state['candidates'].values():
             if item['snapshot']['symbol'] == symbol:
                 starts.append(item.get('history_cursor_ms', rules.next_full_minute_ms(item['snapshot']['received_at_ms'])))
-        starts.extend(p['checked_through_ms'] // MINUTE_MS * MINUTE_MS for p in state['active']
-                      if p['symbol'] == symbol and p['pending_expires_ms'] is not None)
+    starts.extend(p['checked_through_ms'] // MINUTE_MS * MINUTE_MS for p in pending if p['symbol'] == symbol)
     start = min(starts)
     end = min(current + MINUTE_MS, start + 1000 * MINUTE_MS)
     if end <= start:
-        return dict(symbol=symbol, shared_price_reads=0, approved=0)
+        return dict(symbol=symbol, shared_price_reads=0, approved=0, outbox_changed=outbox_changed)
     try:
         rows = fetch(symbol, start, end)
         fetched = clock_ms()
     except Exception as exc:
-        return dict(symbol=symbol, shared_price_reads=1, approved=0, error=type(exc).__name__)
+        return dict(symbol=symbol, shared_price_reads=1, approved=0,
+                    outbox_changed=outbox_changed, error=type(exc).__name__)
     approved, source_errors = 0, 0
     for scope in snapshots:
         try:
@@ -890,15 +936,23 @@ def tick(scopes, *, database_url=None, fetch=None, clock_ms=None, connect=None):
                 state['candidates'] = {k: x for k, x in state['candidates'].items() if x['snapshot']['symbol'] == symbol}
                 created_for_scope = evaluate_ready(state, rows, fetched, conn=conn, scope=scope)
                 state['candidates'].update(others)
-                relevant = [x for x in state['active'] if x['symbol'] == symbol]
-                other_active = [x for x in state['active'] if x['symbol'] != symbol]
-                state['active'] = relevant
-                observe_cancellations(state, rows, fetched)
-                state['active'].extend(other_active)
+                observe_cancellations(state, rows, fetched,
+                                      positions=[p for p in state['active'] if p['symbol'] == symbol])
                 store.prune(state, fetched)
                 store.save(conn, scope, state)
-                store.synchronize(conn, scope, state, fetched)
+                queued = store.synchronize(conn, scope, state, fetched)
             approved += created_for_scope
+            outbox_changed |= queued
         except Exception:
             source_errors += 1
-    return dict(symbol=symbol, shared_price_reads=1, approved=approved, source_errors=source_errors)
+    for scope, positions in legacy_pending.items():
+        if not any(p['symbol'] == symbol for p in positions):
+            continue
+        try:
+            with connect(database_url) as conn:
+                _, queued = _advance_legacy_cancellations(conn, scope, fetched, symbol=symbol, rows=rows)
+            outbox_changed |= queued
+        except Exception:
+            source_errors += 1
+    return dict(symbol=symbol, shared_price_reads=1, approved=approved, source_errors=source_errors,
+                outbox_changed=outbox_changed)

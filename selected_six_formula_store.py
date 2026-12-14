@@ -232,9 +232,16 @@ def approve_state(state, decision, metadata, now_ms):
     return dict(created=True, envelope=deepcopy(value), intent=deepcopy(intent))
 
 
-def synchronize(conn, scope, state, now_ms):
+def synchronize(conn, scope, state, now_ms, *, cancellations_only=False):
     import approved_alert_outbox
-    return approved_alert_outbox.synchronize(conn, key_for(scope), state, now_ms)
+    return approved_alert_outbox.synchronize(conn, key_for(scope), state, now_ms,
+                                          cancellations_only=cancellations_only)
+
+
+def pending_outbox_positions(conn, scope):
+    rows = conn.execute('SELECT source_position_id FROM approved_alert_execution_outbox_mainnet '
+        'WHERE source_key=%s AND NOT canceled AND payload_json IS NOT NULL', (key_for(scope),)).fetchall()
+    return {row['source_position_id'] for row in rows}
 
 
 def approve(conn, scope, decision, metadata, now_ms):
