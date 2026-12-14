@@ -21,6 +21,8 @@ EVIDENCE_VERSION = 'prospective-maxpain-execution-evidence-v1'
 MAX_SOURCE_BYTES = 1024 * 1024
 R2732_SOURCE_PREFIX = 'xrp-r2732-weekdays-lock-cap1-v1:'
 R2732_SOURCE_KEY_ENV = 'EXPERIMENTAL_EXECUTION_FORWARD_R2732_SOURCE_KEY'
+ACTIVE_WATCH_SCOPE_ENV = 'EXPERIMENTAL_EXECUTION_FORWARD_ACTIVE_WATCH_SCOPE'
+WATCH_FAMILIES = frozenset(('sol_sff1361', 'xrp_liquidity_inverse', 'hype_watch_liq4050'))
 
 
 def enabled(env=None):
@@ -31,14 +33,19 @@ def approved_enabled(env=None):
     return (os.environ if env is None else env).get('EXPERIMENTAL_EXECUTION_BRIDGE_MODE') == APPROVED_MODE
 
 
-def approved_source_keys(scopes, *, r2732_source_key=''):
+def active_watch_key(scope_hash):
+    from selected_six_formula_store import key_for
+    return key_for('general-watch:' + scope_hash) if scope_hash else ''
+
+
+def approved_source_keys(scopes, *, r2732_source_key='', active_watch_scope=''):
     import approved_alert_contract as approved
+    from selected_six_formula_store import key_for as selected_key
     keys = []
     for scope in sorted(scopes):
         if not isinstance(scope, str) or not contract.HEX.fullmatch(scope):
             raise contract.ContractError('SOURCE_SCOPE_HASH')
         subscription = 'general-watch:' + scope
-        from selected_six_formula_store import key_for as selected_key
         keys.append(selected_key(subscription))
         from approved_alert_producer import FORMULA_STORES
         keys.extend(version + ':' + hashlib.sha256(subscription.encode()).hexdigest()
@@ -46,11 +53,20 @@ def approved_source_keys(scopes, *, r2732_source_key=''):
         for rule, spec in approved.SPECS.items():
             source_scope = subscription if spec[0] == 'SOL' else subscription + ':' + rule
             keys.append('sol-proximity-notification-store-v1:' + hashlib.sha256(source_scope.encode()).hexdigest())
-    # Keep the configured keys readable for cancellations of previously
-    # delivered occurrences. The override grants new admission to R2732 only.
-    if r2732_source_key and r2732_source_key not in keys:
-        keys.insert(0, r2732_source_key)
-    return keys
+    # Prior subscriptions remain readable so their cancellations can retire entries.
+    return list(dict.fromkeys(key for key in (r2732_source_key, active_watch_key(active_watch_scope), *keys) if key))
+
+
+def _approval_route_keys(keys, value, r2732_key, active_watch_key):
+    if value['family'] == 'r2732':
+        dedicated_key = r2732_key
+    elif value['family'] in WATCH_FAMILIES:
+        dedicated_key = active_watch_key
+    else:
+        dedicated_key = ''
+    dedicated_keys = tuple(key for key in (r2732_key, active_watch_key) if key)
+    return [key for key in keys if key == dedicated_key or
+            (key not in dedicated_keys and (not dedicated_key or value['kind'] == 'CANCEL'))]
 
 
 def _approved_connect(connect=None, *, read_only):
@@ -80,8 +96,12 @@ def read_approved(scopes, fence, *, now=None, env=None, connect=None, deadline_m
     import approved_alert_contract as approved
     import approved_alert_outbox as outbox
     clock = clock or time.monotonic
-    r2732_source_key = (os.environ if env is None else env).get(R2732_SOURCE_KEY_ENV, '')
-    keys = approved_source_keys(scopes, r2732_source_key=r2732_source_key)
+    settings = os.environ if env is None else env
+    r2732_source_key = settings.get(R2732_SOURCE_KEY_ENV, '')
+    active_watch_scope = settings.get(ACTIVE_WATCH_SCOPE_ENV, '')
+    watch_key = active_watch_key(active_watch_scope)
+    keys = approved_source_keys(scopes, r2732_source_key=r2732_source_key,
+                                active_watch_scope=active_watch_scope)
     if keys:
         source_offset %= len(keys)
         keys = keys[source_offset:] + keys[:source_offset]
@@ -96,13 +116,8 @@ def read_approved(scopes, fence, *, now=None, env=None, connect=None, deadline_m
                 break
             batch = outbox.read(conn, [key], isolate=True)
             for value in batch:
-                if r2732_source_key:
-                    is_r2732 = value['family'] == 'r2732'  # Validated exact rule, symbol and side.
-                    if key == r2732_source_key and not is_r2732:
-                        continue
-                    if is_r2732 and key != r2732_source_key and value['kind'] != 'CANCEL':
-                        continue
-                values.append(value)
+                if _approval_route_keys([key], value, r2732_source_key, watch_key):
+                    values.append(value)
             result.blocked_occurrences.update(batch.blocked_occurrences)
             result.source_errors += batch.source_errors
             result.next_source_offset = (source_offset + index + 1) % len(keys)
@@ -133,13 +148,13 @@ def acknowledge_approved(scopes, value, *, env=None, connect=None):
     import approved_alert_contract as approved
     import approved_alert_outbox as outbox
     approved.validate(value)
-    r2732_source_key = (os.environ if env is None else env).get(R2732_SOURCE_KEY_ENV, '')
-    keys = approved_source_keys(scopes, r2732_source_key=r2732_source_key)
-    if r2732_source_key:
-        if value['family'] != 'r2732':
-            keys.remove(r2732_source_key)
-        elif value['kind'] != 'CANCEL':
-            keys = [r2732_source_key]
+    settings = os.environ if env is None else env
+    r2732_source_key = settings.get(R2732_SOURCE_KEY_ENV, '')
+    active_watch_scope = settings.get(ACTIVE_WATCH_SCOPE_ENV, '')
+    watch_key = active_watch_key(active_watch_scope)
+    keys = approved_source_keys(scopes, r2732_source_key=r2732_source_key,
+                                active_watch_scope=active_watch_scope)
+    keys = _approval_route_keys(keys, value, r2732_source_key, watch_key)
     with _approved_connect(connect, read_only=False) as conn:
         outbox.acknowledge(conn, keys, value)
     return True

@@ -61,7 +61,8 @@ def configuration(env):
             allowed_hosts=tuple(hosts),
             secret=env.get('EXPERIMENTAL_EXECUTION_FORWARD_SECRET', ''),
             fence=fence, mode=mode,
-            r2732_source_key=env.get(bridge.R2732_SOURCE_KEY_ENV, '')).validate()
+            r2732_source_key=env.get(bridge.R2732_SOURCE_KEY_ENV, ''),
+            active_watch_scope=env.get(bridge.ACTIVE_WATCH_SCOPE_ENV, '')).validate()
         return Configuration(cfg, tuple(sorted(scopes)))
     except (ValueError, TypeError, AttributeError, OverflowError):
         # Never include URLs, credentials, environment values or parsed input
@@ -121,9 +122,7 @@ class Forwarder:
                 # adapter performs at most one shared 1,000-minute symbol read;
                 # no extra scheduler, parallel loop or catch-up burst exists.
                 try:
-                    import selected_six_formula_source
-                    source_report = selected_six_formula_source.tick(
-                        ['general-watch:' + scope for scope in self.config.scopes])
+                    source_report = self.advance_selected_source()
                     if source_report.get('approved'):
                         self.wake.set()
                 except Exception:
@@ -134,10 +133,21 @@ class Forwarder:
             elif stop.wait(DELAY_SECONDS):
                 return
 
+    def advance_selected_source(self):
+        import selected_six_formula_source
+        active = self.config.transport.active_watch_scope
+        scopes = ['general-watch:' + scope for scope in self.config.scopes]
+        if not active:
+            return selected_six_formula_source.tick(scopes)
+        active = 'general-watch:' + active
+        return selected_six_formula_source.tick([active],
+            cancellation_scopes=[scope for scope in scopes if scope != active])
+
     def source_committed(self, source_key):
         if (self.config and self.config.transport.mode == transport.APPROVED_MODE
                 and source_key in bridge.approved_source_keys(self.config.scopes,
-                    r2732_source_key=self.config.transport.r2732_source_key)):
+                    r2732_source_key=self.config.transport.r2732_source_key,
+                    active_watch_scope=self.config.transport.active_watch_scope)):
             self.wake.set()
 
 

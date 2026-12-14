@@ -818,7 +818,7 @@ def observe_cancellations(state, rows, now_ms):
     return changed
 
 
-def tick(scopes, *, database_url=None, fetch=None, clock_ms=None, connect=None):
+def tick(scopes, *, cancellation_scopes=(), database_url=None, fetch=None, clock_ms=None, connect=None):
     """At most one 1,000-minute shared price call; caller drains queue first.
 
     No database lock/transaction spans the provider call. A slow or unavailable
@@ -830,34 +830,40 @@ def tick(scopes, *, database_url=None, fetch=None, clock_ms=None, connect=None):
     connect, fetch = connect or _connect, fetch or prices.fetch_rows
     clock_ms = clock_ms or (lambda: int(time.time()*1000))
     now = clock_ms()
+    approval_scopes = set(scopes)
     snapshots = {}
-    for scope in scopes:
+    for scope in dict.fromkeys((*scopes, *cancellation_scopes)):
+        allow_approval = scope in approval_scopes
         try:
             with connect(database_url) as conn:
-                store.initialize(conn, scope, now)
-                state = store.load(conn, scope, locked=True)
+                state = (store.initialize(conn, scope, now) if allow_approval
+                         else store.load(conn, scope, locked=True))
+                if state is None:
+                    continue
                 store.apply_entry_policy(state, now)
                 store.retire_acknowledged(conn, scope, state, now)
                 store.prune(state, now)
-                try:
-                    with conn.transaction():
-                        read_delivered(conn, state, now)
-                except Exception:
-                    store.count(state, 'delivered_source_errors')
-                try:
-                    with conn.transaction():
-                        read_hype_watch(conn, state, now)
-                except Exception:
-                    store.count(state, 'hype_source_errors')
+                if allow_approval:
+                    try:
+                        with conn.transaction():
+                            read_delivered(conn, state, now)
+                    except Exception:
+                        store.count(state, 'delivered_source_errors')
+                    try:
+                        with conn.transaction():
+                            read_hype_watch(conn, state, now)
+                    except Exception:
+                        store.count(state, 'hype_source_errors')
                 observe_cancellations(state, [], now)
                 store.save(conn, scope, state)
-                store.synchronize(conn, scope, state, now)
-                snapshots[scope] = state
+                store.synchronize(conn, scope, state, now, cancellations_only=not allow_approval)
+            snapshots[scope] = state
         except Exception:
             # A local source/database failure never runs exchange recovery or
             # discards a previous decision, and does not stop another scope.
             continue
-    symbols = sorted({x['snapshot']['symbol'] for s in snapshots.values() for x in s['candidates'].values()}
+    symbols = sorted({x['snapshot']['symbol'] for scope, s in snapshots.items() if scope in approval_scopes
+                      for x in s['candidates'].values()}
         | {x['symbol'] for s in snapshots.values() for x in s['active'] if x['pending_expires_ms'] is not None})
     if not symbols:
         return dict(symbol=None, shared_price_reads=0, approved=0)
@@ -865,10 +871,11 @@ def tick(scopes, *, database_url=None, fetch=None, clock_ms=None, connect=None):
     _SYMBOL_OFFSET += 1
     current = now // MINUTE_MS * MINUTE_MS
     starts = [current]
-    for state in snapshots.values():
-        for item in state['candidates'].values():
-            if item['snapshot']['symbol'] == symbol:
-                starts.append(item.get('history_cursor_ms', rules.next_full_minute_ms(item['snapshot']['received_at_ms'])))
+    for scope, state in snapshots.items():
+        if scope in approval_scopes:
+            for item in state['candidates'].values():
+                if item['snapshot']['symbol'] == symbol:
+                    starts.append(item.get('history_cursor_ms', rules.next_full_minute_ms(item['snapshot']['received_at_ms'])))
         starts.extend(p['checked_through_ms'] // MINUTE_MS * MINUTE_MS for p in state['active']
                       if p['symbol'] == symbol and p['pending_expires_ms'] is not None)
     start = min(starts)
@@ -882,14 +889,17 @@ def tick(scopes, *, database_url=None, fetch=None, clock_ms=None, connect=None):
         return dict(symbol=symbol, shared_price_reads=1, approved=0, error=type(exc).__name__)
     approved, source_errors = 0, 0
     for scope in snapshots:
+        allow_approval = scope in approval_scopes
         try:
             with connect(database_url) as conn:
                 state = store.load(conn, scope, locked=True)
-                # Evaluate only this symbol; restore other independent candidates.
-                others = {k: x for k, x in state['candidates'].items() if x['snapshot']['symbol'] != symbol}
-                state['candidates'] = {k: x for k, x in state['candidates'].items() if x['snapshot']['symbol'] == symbol}
-                created_for_scope = evaluate_ready(state, rows, fetched, conn=conn, scope=scope)
-                state['candidates'].update(others)
+                created_for_scope = 0
+                if allow_approval:
+                    # Evaluate only this symbol; restore other independent candidates.
+                    others = {k: x for k, x in state['candidates'].items() if x['snapshot']['symbol'] != symbol}
+                    state['candidates'] = {k: x for k, x in state['candidates'].items() if x['snapshot']['symbol'] == symbol}
+                    created_for_scope = evaluate_ready(state, rows, fetched, conn=conn, scope=scope)
+                    state['candidates'].update(others)
                 relevant = [x for x in state['active'] if x['symbol'] == symbol]
                 other_active = [x for x in state['active'] if x['symbol'] != symbol]
                 state['active'] = relevant
@@ -897,7 +907,7 @@ def tick(scopes, *, database_url=None, fetch=None, clock_ms=None, connect=None):
                 state['active'].extend(other_active)
                 store.prune(state, fetched)
                 store.save(conn, scope, state)
-                store.synchronize(conn, scope, state, fetched)
+                store.synchronize(conn, scope, state, fetched, cancellations_only=not allow_approval)
             approved += created_for_scope
         except Exception:
             source_errors += 1

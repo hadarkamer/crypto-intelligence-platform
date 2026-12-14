@@ -15,7 +15,7 @@ TABLE = 'approved_alert_execution_outbox_mainnet'
 MAX_PENDING = 8192
 
 
-def synchronize(conn, source_key, state, now_ms):
+def synchronize(conn, source_key, state, now_ms, *, cancellations_only=False):
     """Called inside the existing source transaction; no DDL/commit/network."""
     rows = conn.execute(
         'SELECT occurrence_id,source_position_id,payload_json,source_sequence,canceled '
@@ -63,7 +63,8 @@ def synchronize(conn, source_key, state, now_ms):
     retained = {row['occurrence_id']: row for row in rows}
     for identity in list(records):
         old = retained.get(identity)
-        if old is not None and old['source_sequence'] >= records[identity]['source_sequence']:
+        if ((cancellations_only and (old is None or records[identity]['kind'] != 'CANCEL'))
+                or (old is not None and old['source_sequence'] >= records[identity]['source_sequence'])):
             records.pop(identity)
             ids.pop(identity, None)
     if not records:

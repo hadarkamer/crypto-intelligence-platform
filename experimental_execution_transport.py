@@ -69,6 +69,7 @@ class Config:
     fence: datetime
     mode: str = ''
     r2732_source_key: str = ''
+    active_watch_scope: str = ''
 
     def validate(self):
         _require(self.mode in (MODE, APPROVED_MODE), 'TRANSPORT_DISABLED')
@@ -81,6 +82,9 @@ class Config:
             _require(self.mode == APPROVED_MODE and isinstance(self.r2732_source_key, str)
                 and self.r2732_source_key.startswith(prefix)
                 and contract.HEX.fullmatch(self.r2732_source_key[len(prefix):]), 'TRANSPORT_R2732_SOURCE_KEY')
+        if self.active_watch_scope:
+            _require(self.mode == APPROVED_MODE and isinstance(self.active_watch_scope, str)
+                and contract.HEX.fullmatch(self.active_watch_scope), 'TRANSPORT_ACTIVE_WATCH_SCOPE')
         return self
 
 
@@ -209,6 +213,8 @@ class Sender:
         source_env = {'EXPERIMENTAL_EXECUTION_BRIDGE_MODE': bridge.APPROVED_MODE if approved_mode else bridge.MODE}
         if config.r2732_source_key:
             source_env[bridge.R2732_SOURCE_KEY_ENV] = config.r2732_source_key
+        if config.active_watch_scope:
+            source_env[bridge.ACTIVE_WATCH_SCOPE_ENV] = config.active_watch_scope
         source_ok, source_errors, refreshed, blocked = True, 0, set(), set()
         try:
             kwargs = dict(now=now, env=source_env,

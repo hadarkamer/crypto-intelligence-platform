@@ -232,9 +232,10 @@ def approve_state(state, decision, metadata, now_ms):
     return dict(created=True, envelope=deepcopy(value), intent=deepcopy(intent))
 
 
-def synchronize(conn, scope, state, now_ms):
+def synchronize(conn, scope, state, now_ms, *, cancellations_only=False):
     import approved_alert_outbox
-    return approved_alert_outbox.synchronize(conn, key_for(scope), state, now_ms)
+    return approved_alert_outbox.synchronize(conn, key_for(scope), state, now_ms,
+                                          cancellations_only=cancellations_only)
 
 
 def approve(conn, scope, decision, metadata, now_ms):

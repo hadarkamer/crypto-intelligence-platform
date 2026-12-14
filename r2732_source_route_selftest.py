@@ -82,5 +82,59 @@ class R2732RouteTests(unittest.TestCase):
             self.assertIn(LEGACY_KEY, ack.call_args.args[1])
 
 
+class ActiveWatchRouteTests(unittest.TestCase):
+    def test_forwarder_evaluates_active_watch_scope_and_keeps_legacy_cancellation_scope(self):
+        active_scope = 'b' * 64
+        config = transport.Config('https://isolated.invalid' + transport.PATH,
+            ('isolated.invalid',), 'c' * 64, datetime(2026, 1, 1, tzinfo=timezone.utc),
+            mode=transport.APPROVED_MODE, r2732_source_key=ACTIVE_KEY, active_watch_scope=active_scope)
+        worker = forwarder.Forwarder(forwarder.Configuration(config.validate(), (SCOPE, active_scope)))
+        with patch('selected_six_formula_source.tick') as tick:
+            worker.advance_selected_source()
+            tick.assert_called_once_with(['general-watch:' + active_scope], cancellation_scopes=[LEGACY_SCOPE])
+        for key in (selected_store.key_for('general-watch:' + active_scope), ACTIVE_KEY):
+            worker.wake.clear()
+            worker.source_committed(key)
+            self.assertTrue(worker.wake.is_set())
+        with self.assertRaisesRegex(transport.TransportError, 'TRANSPORT_ACTIVE_WATCH_SCOPE'):
+            replace(config, active_watch_scope='short-suffix').validate()
+
+    def test_watch_approval_and_ack_use_active_key_and_prior_cancel_still_passes(self):
+        inverse = liquidity_inverse()
+        legacy = dict(inverse, proof=dict(inverse['proof'], cycle_id='legacy'))
+        legacy['occurrence_id'] = contract.occurrence_id(legacy)
+        canceled = dict(legacy, kind='CANCEL', source_state='CANCELED', cancel_reason='SOURCE_OBSERVATION_ENDED')
+        approved = contract.moment_ms(canceled['approved_at'])
+        canceled.update(source_sequence=(approved + 1) * 10 + contract.RANK['CANCEL'],
+                        source_as_of=contract.iso_ms(approved + 1))
+        contract.validate(canceled)
+        active_scope = 'b' * 64
+        selected_key = selected_store.key_for('general-watch:' + active_scope)
+        old_selected_key = selected_store.key_for(LEGACY_SCOPE)
+        r2732 = formula_alert('r2732')
+        rows = {selected_key: [inverse, r2732], old_selected_key: [legacy, canceled],
+                ACTIVE_KEY: [r2732, legacy]}
+        env = {'EXPERIMENTAL_EXECUTION_BRIDGE_MODE': bridge.APPROVED_MODE,
+               bridge.R2732_SOURCE_KEY_ENV: ACTIVE_KEY, bridge.ACTIVE_WATCH_SCOPE_ENV: active_scope}
+
+        def read(_conn, keys, *, isolate):
+            self.assertTrue(isolate)
+            batch = ReadBatch()
+            batch.extend(rows.get(keys[0], ()))
+            return batch
+
+        conn = SimpleNamespace()
+        with patch.object(bridge, '_approved_connect', return_value=nullcontext(conn)), \
+                patch('approved_alert_outbox.read', side_effect=read), \
+                patch('approved_alert_outbox.acknowledge') as ack:
+            records = bridge.read_approved([SCOPE], datetime(2026, 1, 1, tzinfo=timezone.utc), env=env)
+            self.assertCountEqual(records, [inverse, canceled, r2732])
+            bridge.acknowledge_approved([SCOPE], inverse, env=env)
+            ack.assert_called_with(conn, [selected_key], inverse)
+            bridge.acknowledge_approved([SCOPE], canceled, env=env)
+            self.assertIn(old_selected_key, ack.call_args.args[1])
+            self.assertNotIn(ACTIVE_KEY, ack.call_args.args[1])
+
+
 if __name__ == '__main__':
     unittest.main()
