@@ -216,6 +216,22 @@ class HadarExecutionRuntime(IsolatedExecutionRuntime):
                  if _lane(fact['account'], fact['symbol']) not in state['simulation_market_blocks']]
         TestnetExecutionRuntime._rejections(self, state, {'rejected_requests': facts}, now)
 
+    def _cycle_proposal(self, state, context, now, *, entries_enabled):
+        observation = context.get('manual_closure_observation')
+        if observation and context.get('basis_revision') == state['revision']:
+            accounts.inventory(state, context, now)
+            external.apply(state, observation, now_ms=now)
+        proposal = super()._cycle_proposal(state, context, now, entries_enabled=entries_enabled)
+        blocked_entries = state.get('entry_blocked', {})
+        for lane, reason in context.get('manual_closure_wait_reasons', {}).items():
+            if state['simulation_market_blocks'].get(lane) == 'MANUAL_OR_UNATTRIBUTED_MARKET_ACTIVITY':
+                state['simulation_market_blocks'][lane] = reason
+                for cid, source in state['sources'].items():
+                    if (_lane(self.store.account, source['source']['symbol']) == lane
+                            and blocked_entries.get(cid) == 'MANUAL_OR_UNATTRIBUTED_MARKET_ACTIVITY'):
+                        blocked_entries[cid] = reason
+        return proposal
+
     def _admit(self, state, cid, context, now, *, risk_snapshot=None):
         # An observation funded for protection can resolve the last unknown
         # request mid-cycle. Save that proof and admit only on a new risk read.

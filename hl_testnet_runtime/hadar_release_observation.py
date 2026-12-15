@@ -114,7 +114,7 @@ class AccountObserver:
 
         market = MarketSnapshot(info.read('metaAndAssetCtxs'), observed_at_ms=at)
         headroom = entry_action_headroom(account, info) if for_entry else None
-        result = dict(at=at, mode=mode, signer=self.signer[0], action_headroom=headroom,
+        result = dict(at=at, venue_at=perp.get('time'), mode=mode, signer=self.signer[0], action_headroom=headroom,
             positions=positions, open_orders=dict(grouped), raw_open_orders=orders,
             meta=market.metadata, assets={})
         for symbol in sorted(set(symbols)):

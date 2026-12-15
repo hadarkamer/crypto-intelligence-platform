@@ -10,7 +10,8 @@ import unittest
 from unittest.mock import patch
 
 import approved_alert_contract as contract
-from approved_alert_fixtures import formula_alert, maxpain_alert
+from approved_alert_fixtures import formula_alert, maxpain_alert, selected_formula_alert
+from experimental_execution_fixtures import r2732_message
 from eth_account import Account
 from hyperliquid.utils.signing import recover_agent_or_user_from_l1_action
 
@@ -43,6 +44,8 @@ class MockHyperliquid(RawVenue):
         self.repeat_fill_history = False
         self.before_read = None
         self.deltas = {}
+        self.short_limits = None
+        self.position_time = None
 
     def connection(self, host, timeout):
         assert host == 'api.hyperliquid.xyz' and timeout == 4
@@ -89,8 +92,14 @@ class MockHyperliquid(RawVenue):
                 positions[coin] = str(Decimal(positions.get(coin, '0')) + Decimal(qty))
             original = super().read(kind, user=user)
             original['assetPositions'] = [dict(position=dict(coin=coin, szi=qty)) for coin, qty in positions.items()]
+            original['time'] = self.position_time if self.position_time is not None else self.now()
             return 200, original
-        return 200, super().read(kind, user=user, coin=payload.get('coin'))
+        result = super().read(kind, user=user, coin=payload.get('coin'))
+        if kind == 'activeAssetData' and self.short_limits is not None:
+            result['maxTradeSzs'][1], result['availableToTrade'][1] = self.short_limits
+        if kind == 'spotClearinghouseState' and self.short_limits is not None:
+            result['balances'][0]['hold'] = '0'
+        return 200, result
 
     def exchange(self, body):
         action = body['action']
@@ -465,6 +474,109 @@ class ProductionPathTests(DeliveryPostgresFixture):
         self.assertEqual(self.venue.book[98]['status'], 'open')
         self.assertEqual(self.store.load()['simulation_market_blocks'][_lane(ADDRESS, 'XRP')],
                          'MANUAL_OR_UNATTRIBUTED_MARKET_ACTIVITY')
+
+    def test_manual_xrp_close_releases_new_signal_after_two_fresh_observations(self):
+        signal = formula_alert('r2732', approved_ms=SOURCE_TIME + 60_000)
+        terms = r2732_message(entry=.76734, decision_ms=SOURCE_TIME)
+        signal.update({k: terms[k] for k in ('entry', 'stop', 'take_profit', 'policy')})
+        signal['occurrence_id'] = contract.occurrence_id(signal)
+        cid = signal['occurrence_id']
+        lane = _lane(ADDRESS, 'XRP')
+        self.venue.mark, self.venue.max_size = '.76767', '3500'
+        self.venue.short_limits, self.venue.margin = ('3500', '200'), '200'
+        self.publish(signal)
+        self.assertEqual(self.http.tick()['delivered'], 1)
+        result = self.service.tick()
+        self.assertEqual(result.get('operation'), 'ENTRY', (result, self.store.load().get('entry_blocked')))
+        entry = self.venue.book[100]
+        for qty, px in (('564', '.76768'), ('303', '.76767'), ('435', '.76767')):
+            self.venue.fill(100, qty)
+            self.venue.fills[-1]['px'] = px
+        if entry['status'] == 'open':
+            self.venue.close(100)
+        self.settle(3)
+        self.assertEqual(self.store.load()['snapshots'][lane]['position_quantity'], '-1302')
+        self.assertEqual(len(self.live_exits()), 2)
+        sent = len(self.venue.sent)
+        self.venue.now_ms += 4_000
+        for order in self.live_exits().values():
+            envelope = self.venue.book[order['oid']]
+            envelope.update(status='reduceOnlyCanceled', statusTimestamp=self.venue.now())
+        for qty, px, pos in (('580', '.75706', '-1302'), ('91', '.75707', '-722'),
+                             ('631', '.75707', '-631')):
+            self.venue.fills.append(dict(coin='XRP', oid=635326283217, tid=len(self.venue.fills)+1,
+                sz=qty, px=px, side='B', time=self.venue.now(), fee='.01', feeToken='USDC',
+                dir='Close Short', startPosition=pos))
+        self.venue.position_time = self.venue.now() - 198
+        self.venue.deltas['XRP'] = '-1302'
+        self.venue.now_ms += 10
+        self.service.tick()
+        stale = self.store.load()
+        self.assertEqual(stale['trades'][cid]['phase'], 'OPEN')
+        self.assertIn(lane, stale['simulation_market_blocks'])
+        self.venue.position_time = None
+        del self.venue.deltas['XRP']
+        self.service.tick()
+        self.assertEqual(self.store.load()['trades'][cid]['phase'], 'OPEN')
+        self.service.tick()  # The same timestamp is never a second observation.
+        self.assertEqual(self.store.load()['trades'][cid]['phase'], 'OPEN')
+        self.venue.now_ms += 1
+        self.service = self.open_execution()
+        self.service.tick()
+        closed = self.store.load()
+        self.assertEqual(closed['trades'][cid]['phase'], 'MANUALLY_CLOSED')
+        self.assertNotIn(lane, closed['simulation_market_blocks'])
+        self.assertEqual(len(self.venue.sent), sent)
+        # The exchange test clock jumps a minute. Age PostgreSQL budget admissions
+        # as well, since the budget uses the database clock.
+        self.venue.now_ms += 70_000
+        with self.journal._transaction() as conn:
+            conn.execute(f"UPDATE {TICKETS} SET admitted_at = admitted_at - interval '70 seconds'")
+        self.assertEqual(self.service.tick(), {})
+        archived = self.store.archive_record(cid)['trade']
+        self.assertEqual(archived['phase'], 'MANUALLY_CLOSED')
+        fills = [f for f in archived['manual_closure_snapshot']['fills'] if f['oid'] == '635326283217']
+        self.assertEqual(sum(Decimal(f['quantity']) for f in fills), Decimal(1302))
+        self.venue.mark = '100'
+        fresh = selected_formula_alert('xrp_liquidity_inverse',
+            reference_ms=SOURCE_TIME + 120_000, cycle='after-manual-close')
+        self.publish(fresh)
+        self.assertEqual(self.http.tick()['delivered'], 1)
+        result = self.service.tick()
+        self.assertEqual(result.get('operation'), 'ENTRY', (result, self.store.load().get('entry_blocked')))
+        self.assertEqual(len(self.venue.sent), sent+1)
+        self.assertIn(fresh['occurrence_id'], self.store.load()['trades'])
+        self.settle(2)
+        self.assertEqual(len(self.venue.sent), sent+1)
+
+    def test_partial_manual_close_stays_open_and_does_not_block_sol(self):
+        signal = self.publish_next('xrp_liquidity_inverse', 'open-xrp')
+        self.assertEqual(self.service.tick()['operation'], 'ENTRY')
+        self.venue.fill(100, '2')
+        self.settle(3)
+        self.assertEqual(len(self.live_exits()), 2)
+        self.venue.now_ms += 2
+        self.venue.fills.append(dict(coin='XRP', oid=635326283217, tid=len(self.venue.fills)+1,
+            sz='1', px='99', side='B', time=self.venue.now(), fee='.01', feeToken='USDC',
+            dir='Close Short', startPosition='-2'))
+        self.venue.now_ms += 70_000
+        with self.journal._transaction() as conn:
+            conn.execute(f"UPDATE {TICKETS} SET admitted_at = admitted_at - interval '70 seconds'")
+        xrp = self.publish_next('xrp_liquidity_inverse', 'xrp-after-partial')
+        sol = selected_formula_alert('sol_sff1361',
+            reference_ms=SOURCE_TIME + 120_000, cycle='sol-during-partial')
+        self.publish(sol)
+        self.assertEqual(self.http.tick()['delivered'], 1)
+        result = self.service.tick()
+        self.assertEqual(result.get('operation'), 'ENTRY', (result, self.store.load().get('entry_blocked')))
+        state = self.store.load()
+        self.assertEqual(state['trades'][signal['occurrence_id']]['phase'], 'OPEN')
+        self.assertEqual(state['entry_blocked'][xrp['occurrence_id']],
+                         'HADAR_MANUAL_CLOSE_POSITION_NOT_FLAT')
+        self.assertNotIn(xrp['occurrence_id'], state['trades'])
+        self.assertIn(sol['occurrence_id'], state['trades'])
+        self.assertIsNone(self.store.archive_record(signal['occurrence_id']))
+        self.assertEqual(len(self.live_exits()), 2)
 
     def test_rate_limit_and_stale_data_cannot_refresh_the_entry_window(self):
         signal = self.publish_next()

@@ -10,6 +10,7 @@ import approved_alert_contract as contract
 from . import checks, experimental_plan_intake as intake
 from .card_sync_evidence import PublicReader
 from .experimental_execution_runtime import FINAL, IsolatedExecutionRuntime, _source_active
+from .experimental_external_activity import MANUAL_CLOSED
 from .experimental_plan_store import reduce_source
 from .experimental_runtime_owner import OwnerError, ProcessLease
 from .hadar_account_read import ADDRESS_ENV
@@ -181,6 +182,8 @@ class ExecutionService(Service):
         waiting = any(source['entry_permission'] == 'WAITING' and cid not in state['trades']
                       for cid, source in state['sources'].items())
         if not waiting and not any(trade['phase'] not in FINAL for trade in state['trades'].values()):
+            if any(trade['phase'] == MANUAL_CLOSED for trade in state['trades'].values()):
+                self.worker._compact_history()
             return {}
         result = self.worker.run_once(entries_enabled=self.worker.venue.entries_enabled())
         self.entry_status = result['status']
