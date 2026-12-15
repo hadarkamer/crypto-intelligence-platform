@@ -182,6 +182,7 @@ class ExecutionService(Service):
         waiting = any(source['entry_permission'] == 'WAITING' and cid not in state['trades']
                       for cid, source in state['sources'].items())
         if not waiting and not any(trade['phase'] not in FINAL for trade in state['trades'].values()):
+            self.worker.settle_portfolios(state)
             if any(trade['phase'] == MANUAL_CLOSED for trade in state['trades'].values()):
                 self.worker._compact_history()
             return {}

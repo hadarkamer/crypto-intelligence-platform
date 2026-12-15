@@ -1,5 +1,6 @@
 """Single-account execution composition for the Hadar release."""
 import json
+import logging
 from threading import Lock
 from uuid import uuid4
 
@@ -7,6 +8,8 @@ from . import card_lifecycle as life, checks, filled_quantity_dispatch as wire
 from .card_sync_evidence import PublicReader
 from . import experimental_account_simulation as accounts
 from . import experimental_external_activity as external
+from . import hadar_compounding as compounding
+from .formula_accounting import AccountingError
 from .experimental_execution_runtime import FINAL, IsolatedExecutionRuntime, _lane, _remaining, _source_active, _sum
 from .experimental_live_dispatch import LiveDispatchError, post_exchange
 from .experimental_live_runtime import LOCAL_ENTRY_REFUSALS, TestnetExecutionRuntime
@@ -20,6 +23,7 @@ from .hadar_release_state import HadarTradingState
 from .request_budget import Budget
 
 ENTRY_ENV = 'HADAR_ENTRIES_ENABLED'
+LOG = logging.getLogger(__name__)
 
 
 class HadarUnsent(wire.DefinitelyUnsent):
@@ -194,14 +198,47 @@ class HadarExecutionRuntime(IsolatedExecutionRuntime):
     def run_once(self, *, entries_enabled=False):
         with self._cycle_lock:
             self.venue.owner.verify()
+            if not self.store.load().get(compounding.LEDGER, {}).get('ready'):
+                self._discover_portfolios()
             self.venue.observer.public = PublicReader(budget=self.venue.budget, priority='protection')
             result = super().run_once(entries_enabled=entries_enabled and self.venue.entries_enabled())
+            if 'operation' not in result:
+                self.settle_portfolios(self.store.load())
             if result['status'] == 'WAITING_FOR_FRESH_ACCOUNT_OBSERVATION' and self.venue.wait_status:
                 result['status'] = self.venue.wait_status
             if result['status'] == 'SOFTWARE_ATTEMPT_RECORDED_AWAITING_OBSERVATION':
                 result['status'] = 'HADAR_ATTEMPT_RECORDED_AWAITING_OBSERVATION'
             return {**{key: result[key] for key in ('status', 'operation') if key in result},
                     'mode': 'hadar_mainnet', 'real_exchange_requests_sent': self.venue.sent}
+
+    def settle_portfolios(self, state):
+        if not state.get(compounding.LEDGER, {}).get('ready'):
+            self.venue.owner.verify()
+            self._discover_portfolios()
+            return
+        trade = compounding.next_trade(state, self.venue.now())
+        if trade is None:
+            return
+        self.venue.owner.verify()
+        reader = PublicReader(budget=self.venue.budget, priority='background')
+        try:
+            result = compounding.collect(trade, reader)
+        except (ValueError, OSError) as exc:
+            reason = str(exc) if isinstance(exc, AccountingError) else 'FORMULA_COST_EVIDENCE_PENDING'
+            result = None, None, None, reason
+        self.venue.owner.verify()
+        self.store.mutate(lambda current: compounding.record(current, trade, result, self.venue.now()))
+
+    def _discover_portfolios(self):
+        try:
+            self.store.discover_closed_trades()
+        except (ValueError, RuntimeError, OSError):
+            # A history read failure closes entry admission through the ledger
+            # gate. Continue the normal cycle so existing orders stay protected.
+            LOG.warning('HADAR_HISTORY_RECONCILIATION_PENDING')
+
+    def _scoped_risk(self, state, source):
+        return compounding.risk_for(state, source['rule_id'])
 
     def _transport_admission(self, request, *, decision_at_ms, deadline_ms):
         # The live venue binds the PostgreSQL budget permit after preparation.
@@ -241,6 +278,9 @@ class HadarExecutionRuntime(IsolatedExecutionRuntime):
             return None
         try:
             return super()._admit(state, cid, context, now, risk_snapshot=risk_snapshot)
+        except AccountingError as exc:
+            state.setdefault('entry_blocked', {})[cid] = str(exc)
+            return None
         except ValueError as exc:
             if str(exc) not in LOCAL_ENTRY_REFUSALS:
                 raise

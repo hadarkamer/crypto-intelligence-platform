@@ -665,6 +665,9 @@ class IsolatedExecutionRuntime:
     _r2732_initial = staticmethod(r2732_entry.initial)
     _r2732_admission = staticmethod(r2732_entry.entry_admission)
 
+    def _scoped_risk(self, state, source):
+        return accounts.risk_snapshot(state, source)
+
     def _admit(self, state, cid, context, now, *, risk_snapshot=None):
         source = state['sources'][cid]; msg = source['source']
         if contract.entry_retirement_required(msg):
@@ -706,8 +709,9 @@ class IsolatedExecutionRuntime:
         entry_risk = None
         risk_budget = budget()
         if scoped:
-            entry_risk = accounts.risk_snapshot(state, msg)
-            risk_budget = _number(entry_risk['planned_usd'])
+            from .formula_accounting import validate_risk
+            entry_risk = self._scoped_risk(state, msg)
+            risk_budget = validate_risk(entry_risk, msg['rule_id'])
         elif approved and state.get('domain') == 'mainnet':
             from . import formula_accounting as accounting
             if risk_snapshot is not None:
@@ -1091,7 +1095,9 @@ class IsolatedExecutionRuntime:
                 or evidence['action_headroom'] < roles.ENTRY_ACTION_HEADROOM):
             return 'WAITING_FOR_FRESH_ACCOUNT_OBSERVATION'
         try:
-            risk = accounts.risk_snapshot(state, source)
+            risk = self._scoped_risk(state, source)
+            if risk != state['trades'][cid].get('simulation_risk'):
+                return 'FINAL_SIMULATION_RISK_CHANGED'
             boundary._source(source, current, now, entry=False)
             prepared, action = boundary._terms(request, source, context['metadata'], formula_risk=risk)
             mark = _number(self._mark(proposal, context, now)['mark_price'])

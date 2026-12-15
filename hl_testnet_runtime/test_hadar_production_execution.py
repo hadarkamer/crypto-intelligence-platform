@@ -39,6 +39,7 @@ class MockHyperliquid(RawVenue):
         super().__init__()
         self.agent = Account.from_key(MOCK_KEY).address.lower()
         self.book, self.fills, self.sent = {}, [], []
+        self.funding = []
         self.lose_reply = False
         self.reject_next = False
         self.repeat_fill_history = False
@@ -80,6 +81,10 @@ class MockHyperliquid(RawVenue):
             assert user == ADDRESS and payload.get('aggregateByTime') is False
             rows = [fill for fill in self.fills if payload['startTime'] <= fill['time'] <= payload['endTime']]
             return 200, rows + rows if self.repeat_fill_history else rows
+        if kind == 'userFunding':
+            assert user == ADDRESS
+            return 200, [row for row in self.funding
+                         if payload['startTime'] <= row['time'] <= payload['endTime']]
         if kind == 'frontendOpenOrders':
             assert user == ADDRESS
             return 200, [row['order'] for row in self.book.values() if row['status'] == 'open']
@@ -152,7 +157,8 @@ class MockHyperliquid(RawVenue):
         row['sz'] = str(remaining)
         envelope.update(status='open' if remaining else 'filled', statusTimestamp=self.now())
         self.fills.append(dict(coin=row['coin'], oid=oid, tid=len(self.fills)+1, sz=quantity,
-            px=row['limitPx'], side=row['side'], time=self.now(), fee='0.01', feeToken='USDC'))
+            px=row['limitPx'], side=row['side'], time=self.now(), fee='0.01', feeToken='USDC',
+            closedPnl='0'))
 
 
 class ReleaseConfigTests(unittest.TestCase):
@@ -492,6 +498,9 @@ class ProductionPathTests(DeliveryPostgresFixture):
         for qty, px in (('564', '.76768'), ('303', '.76767'), ('435', '.76767')):
             self.venue.fill(100, qty)
             self.venue.fills[-1]['px'] = px
+        self.venue.fills[-1]['fee'] = '.843343'
+        self.venue.funding.append(dict(time=self.venue.now()+1, hash='0x'+'a'*64,
+            delta=dict(type='funding', coin='XRP', szi='-1302', usdc='-.107875')))
         if entry['status'] == 'open':
             self.venue.close(100)
         self.settle(3)
@@ -506,7 +515,7 @@ class ProductionPathTests(DeliveryPostgresFixture):
                              ('631', '.75707', '-631')):
             self.venue.fills.append(dict(coin='XRP', oid=635326283217, tid=len(self.venue.fills)+1,
                 sz=qty, px=px, side='B', time=self.venue.now(), fee='.01', feeToken='USDC',
-                dir='Close Short', startPosition=pos))
+                dir='Close Short', startPosition=pos, closedPnl='13.812208' if qty == '631' else '0'))
         self.venue.position_time = self.venue.now() - 198
         self.venue.deltas['XRP'] = '-1302'
         self.venue.now_ms += 10
@@ -535,17 +544,31 @@ class ProductionPathTests(DeliveryPostgresFixture):
         self.assertEqual(self.service.tick(), {})
         archived = self.store.archive_record(cid)['trade']
         self.assertEqual(archived['phase'], 'MANUALLY_CLOSED')
+        self.assertEqual(Decimal(archived['settlement']['net_usd']), Decimal('12.810990'))
+        from .hadar_compounding import risk_for
+        self.assertEqual(Decimal(risk_for(self.store.load(), signal['rule_id'])['planned_usd']),
+                         Decimal('5.6405495'))
         fills = [f for f in archived['manual_closure_snapshot']['fills'] if f['oid'] == '635326283217']
         self.assertEqual(sum(Decimal(f['quantity']) for f in fills), Decimal(1302))
-        self.venue.mark = '100'
-        fresh = selected_formula_alert('xrp_liquidity_inverse',
-            reference_ms=SOURCE_TIME + 120_000, cycle='after-manual-close')
+        inverse = self.short('xrp_liquidity_inverse', 'independent-risk')
+        self.assertEqual(Decimal(risk_for(self.store.load(), inverse['rule_id'])['planned_usd']), Decimal(5))
+        next_decision = SOURCE_TIME + 900_000
+        self.venue.now_ms = next_decision + 70_000
+        fresh = formula_alert('r2732', approved_ms=next_decision + 60_000)
+        terms = r2732_message(entry=.76734, decision_ms=next_decision)
+        fresh.update({k: terms[k] for k in ('entry', 'stop', 'take_profit', 'policy')})
+        fresh['occurrence_id'] = contract.occurrence_id(fresh)
         self.publish(fresh)
         self.assertEqual(self.http.tick()['delivered'], 1)
         result = self.service.tick()
         self.assertEqual(result.get('operation'), 'ENTRY', (result, self.store.load().get('entry_blocked')))
         self.assertEqual(len(self.venue.sent), sent+1)
-        self.assertIn(fresh['occurrence_id'], self.store.load()['trades'])
+        next_trade = self.store.load()['trades'][fresh['occurrence_id']]
+        self.assertEqual(Decimal(next_trade['simulation_risk']['planned_usd']), Decimal('5.6405495'))
+        placed_risk = Decimal(next_trade['quantity']) * abs(
+            Decimal(next_trade['prices']['stop']) - Decimal(next_trade['prices']['entry']))
+        self.assertGreater(placed_risk, Decimal(5))
+        self.assertLessEqual(placed_risk, Decimal('5.6405495'))
         self.settle(2)
         self.assertEqual(len(self.venue.sent), sent+1)
 
@@ -570,6 +593,7 @@ class ProductionPathTests(DeliveryPostgresFixture):
         result = self.service.tick()
         self.assertEqual(result.get('operation'), 'ENTRY', (result, self.store.load().get('entry_blocked')))
         state = self.store.load()
+        self.assertEqual(state['hadar_compounding']['portfolios'][signal['rule_id']]['balance_usd'], '100')
         self.assertEqual(state['trades'][signal['occurrence_id']]['phase'], 'OPEN')
         self.assertEqual(state['entry_blocked'][xrp['occurrence_id']],
                          'HADAR_MANUAL_CLOSE_POSITION_NOT_FLAT')
@@ -577,6 +601,34 @@ class ProductionPathTests(DeliveryPostgresFixture):
         self.assertIn(sol['occurrence_id'], state['trades'])
         self.assertIsNone(self.store.archive_record(signal['occurrence_id']))
         self.assertEqual(len(self.live_exits()), 2)
+
+    def test_backfills_archived_loss_once_then_sizes_next_sol_entry(self):
+        old = self.short('sol_sff1361', 'before-compounding')
+        cid = old['occurrence_id']
+        older = self.venue.now() - 50_000
+        with self.store._history_transaction() as (db, _, save):
+            db.insert(dict(occurrence_id=cid, source={}, snapshots={}, trade=dict(
+                cid=cid, source=old, phase='CLOSED', account=ADDRESS, symbol='SOL', side='SHORT', orders={},
+                entry_fills={'hl:1': dict(order_id='200', at_ms=older, quantity='1', price='100')},
+                exit_fills={'hl:2': dict(order_id='201', at_ms=older+50, quantity='1', price='101')})))
+            save()
+        common = dict(coin='SOL', sz='1', fee='0.01', feeToken='USDC')
+        self.venue.fills.extend([
+            dict(common, oid=200, tid=1, side='A', px='100', time=older, closedPnl='0'),
+            dict(common, oid=201, tid=2, side='B', px='101', time=older+50, closedPnl='-1')])
+        self.assertEqual(self.service.tick(), {})
+        self.assertEqual(self.service.tick(), {})
+        self.service = self.open_execution()
+        self.assertEqual(self.service.tick(), {})
+        ledger = self.store.load()['hadar_compounding']
+        self.assertEqual(ledger['portfolios'][old['rule_id']], dict(balance_usd='98.98', revision=1))
+        self.assertEqual(Decimal(ledger['backfill_receipts'][cid]['net_usd']), Decimal('-1.02'))
+        fresh = self.publish_next('sol_sff1361', 'after-compounding')
+        result = self.service.tick()
+        self.assertEqual(result.get('operation'), 'ENTRY', result)
+        trade = self.store.load()['trades'][fresh['occurrence_id']]
+        self.assertEqual(Decimal(trade['simulation_risk']['planned_usd']), Decimal('4.949'))
+        self.assertEqual(len(self.venue.sent), 1)
 
     def test_rate_limit_and_stale_data_cannot_refresh_the_entry_window(self):
         signal = self.publish_next()
