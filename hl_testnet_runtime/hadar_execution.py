@@ -1,5 +1,6 @@
 """Single-account execution composition for the Hadar release."""
 import json
+import logging
 from threading import Lock
 from uuid import uuid4
 
@@ -7,19 +8,22 @@ from . import card_lifecycle as life, checks, filled_quantity_dispatch as wire
 from .card_sync_evidence import PublicReader
 from . import experimental_account_simulation as accounts
 from . import experimental_external_activity as external
+from . import hadar_compounding as compounding
+from .formula_accounting import AccountingError
 from .experimental_execution_runtime import FINAL, IsolatedExecutionRuntime, _lane, _remaining, _source_active, _sum
 from .experimental_live_dispatch import LiveDispatchError, post_exchange
 from .experimental_live_runtime import LOCAL_ENTRY_REFUSALS, TestnetExecutionRuntime
 from .experimental_price_evidence import ArchivedPriceEvidence, MAX_SAMPLE_AGE_MS, MINUTE_MS, PriceEvidenceError
 from .experimental_runtime_owner import ProcessLease
 from .hadar_account_read import _retry_delay
-from .hadar_dispatch import HadarDispatchError, signed_payload
+from .hadar_dispatch import HadarDispatchError, SignerLinkReadError, request_expires_at, signed_payload
 from .hadar_execution_evidence import execution_context
 from .hadar_release_observation import AccountObserver, ReadWait
 from .hadar_release_state import HadarTradingState
 from .request_budget import Budget
 
 ENTRY_ENV = 'HADAR_ENTRIES_ENABLED'
+LOG = logging.getLogger(__name__)
 
 
 class HadarUnsent(wire.DefinitelyUnsent):
@@ -133,24 +137,33 @@ class HadarVenue:
                 snapshot['position_quantity'], signed=True):
             raise HadarDispatchError('HADAR_LANE_CHANGED_BEFORE_TRANSPORT')
 
-    def send(self, request, *, admission):
+    def send(self, request):
         proposal = request['proposal']
         token = uuid4().hex
         entry = proposal['operation'] == 'ENTRY'
         try:
-            admission.validate(request)
             self.owner.verify()
             state = self.store.load()
             if state['requests'].get(request['request_id']) != request:
                 raise HadarDispatchError('HADAR_EXACT_UNCLAIMED_REQUEST_REQUIRED')
-            self._check_live_lane(state, proposal)
-            payload = signed_payload(self.store, self.observer, request, self.owner,
-                entries_enabled=self.entries_enabled(), claim_token=token, expected_revision=state['revision'])
+            for attempt in range(2):
+                self._check_live_lane(state, proposal)
+                try:
+                    payload = signed_payload(self.store, self.observer, request, self.owner,
+                        entries_enabled=self.entries_enabled(), claim_token=token, expected_revision=state['revision'])
+                    break
+                except SignerLinkReadError as exc:
+                    if not (entry and attempt == 0 and exc.transient and self.entries_enabled()
+                            and self.now() < request_expires_at(request)
+                            and _source_active(state['sources'][proposal['card_id']], self.now())):
+                        raise
             body = json.dumps(payload, allow_nan=False, separators=(',', ':')).encode()
             if len(body) > 16384:
                 raise HadarDispatchError('HADAR_REQUEST_TOO_LARGE')
             permit = self.budget.acquire('/exchange', dict(action=payload['action']),
                 priority='background' if entry else 'protection')
+            admission = wire.TransportAdmission(proposal, permit)
+            admission.bind(request)
             current = self.store.load()
             if (current['revision'] != state['revision'] + 1
                     or current['requests'][request['request_id']].get('hadar_signature_claim') != token):
@@ -160,7 +173,6 @@ class HadarVenue:
                 raise HadarDispatchError('HADAR_ENTRY_AUTHORITY_NOT_CURRENT')
             self.owner.verify()
             admission.consume(request)
-            permit.check()
             if self.now() >= payload['expiresAfter']:
                 raise HadarDispatchError('HADAR_DURABLE_REQUEST_EXPIRED')
         except (ValueError, TypeError, KeyError) as exc:
@@ -194,14 +206,51 @@ class HadarExecutionRuntime(IsolatedExecutionRuntime):
     def run_once(self, *, entries_enabled=False):
         with self._cycle_lock:
             self.venue.owner.verify()
+            if not self.store.load().get(compounding.LEDGER, {}).get('ready'):
+                self._discover_portfolios()
             self.venue.observer.public = PublicReader(budget=self.venue.budget, priority='protection')
             result = super().run_once(entries_enabled=entries_enabled and self.venue.entries_enabled())
+            if 'operation' not in result:
+                self.settle_portfolios(self.store.load())
             if result['status'] == 'WAITING_FOR_FRESH_ACCOUNT_OBSERVATION' and self.venue.wait_status:
                 result['status'] = self.venue.wait_status
             if result['status'] == 'SOFTWARE_ATTEMPT_RECORDED_AWAITING_OBSERVATION':
                 result['status'] = 'HADAR_ATTEMPT_RECORDED_AWAITING_OBSERVATION'
             return {**{key: result[key] for key in ('status', 'operation') if key in result},
                     'mode': 'hadar_mainnet', 'real_exchange_requests_sent': self.venue.sent}
+
+    def settle_portfolios(self, state):
+        if not state.get(compounding.LEDGER, {}).get('ready'):
+            self.venue.owner.verify()
+            self._discover_portfolios()
+            return
+        trade = compounding.next_trade(state, self.venue.now())
+        if trade is None:
+            return
+        self.venue.owner.verify()
+        reader = PublicReader(budget=self.venue.budget, priority='background')
+        try:
+            result = compounding.collect(trade, reader)
+        except (ValueError, OSError) as exc:
+            reason = str(exc) if isinstance(exc, AccountingError) else 'FORMULA_COST_EVIDENCE_PENDING'
+            result = None, None, None, reason
+        self.venue.owner.verify()
+        self.store.mutate(lambda current: compounding.record(current, trade, result, self.venue.now()))
+
+    def _discover_portfolios(self):
+        try:
+            self.store.discover_closed_trades()
+        except (ValueError, RuntimeError, OSError):
+            # A history read failure closes entry admission through the ledger
+            # gate. Continue the normal cycle so existing orders stay protected.
+            LOG.warning('HADAR_HISTORY_RECONCILIATION_PENDING')
+
+    def _scoped_risk(self, state, source):
+        return compounding.risk_for(state, source['rule_id'])
+
+    def _transport_admission(self, request, *, decision_at_ms, deadline_ms):
+        # The live venue binds the PostgreSQL budget permit after preparation.
+        return None
 
     def _certified_current(self, current, request, certificate):
         return current == request or (isinstance(certificate, HadarUnsent)
@@ -212,6 +261,22 @@ class HadarExecutionRuntime(IsolatedExecutionRuntime):
                  if _lane(fact['account'], fact['symbol']) not in state['simulation_market_blocks']]
         TestnetExecutionRuntime._rejections(self, state, {'rejected_requests': facts}, now)
 
+    def _cycle_proposal(self, state, context, now, *, entries_enabled):
+        observation = context.get('manual_closure_observation')
+        if observation and context.get('basis_revision') == state['revision']:
+            accounts.inventory(state, context, now)
+            external.apply(state, observation, now_ms=now)
+        proposal = super()._cycle_proposal(state, context, now, entries_enabled=entries_enabled)
+        blocked_entries = state.get('entry_blocked', {})
+        for lane, reason in context.get('manual_closure_wait_reasons', {}).items():
+            if state['simulation_market_blocks'].get(lane) == 'MANUAL_OR_UNATTRIBUTED_MARKET_ACTIVITY':
+                state['simulation_market_blocks'][lane] = reason
+                for cid, source in state['sources'].items():
+                    if (_lane(self.store.account, source['source']['symbol']) == lane
+                            and blocked_entries.get(cid) == 'MANUAL_OR_UNATTRIBUTED_MARKET_ACTIVITY'):
+                        blocked_entries[cid] = reason
+        return proposal
+
     def _admit(self, state, cid, context, now, *, risk_snapshot=None):
         # An observation funded for protection can resolve the last unknown
         # request mid-cycle. Save that proof and admit only on a new risk read.
@@ -221,6 +286,9 @@ class HadarExecutionRuntime(IsolatedExecutionRuntime):
             return None
         try:
             return super()._admit(state, cid, context, now, risk_snapshot=risk_snapshot)
+        except AccountingError as exc:
+            state.setdefault('entry_blocked', {})[cid] = str(exc)
+            return None
         except ValueError as exc:
             if str(exc) not in LOCAL_ENTRY_REFUSALS:
                 raise

@@ -1,5 +1,6 @@
 """Production intake, wire transport and reconciliation against a simulated venue."""
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
@@ -9,10 +10,12 @@ import unittest
 from unittest.mock import patch
 
 import approved_alert_contract as contract
-from approved_alert_fixtures import formula_alert, maxpain_alert
+from approved_alert_fixtures import formula_alert, maxpain_alert, selected_formula_alert
+from experimental_execution_fixtures import r2732_message
 from eth_account import Account
 from hyperliquid.utils.signing import recover_agent_or_user_from_l1_action
 
+from . import hadar_compounding as compounding
 from . import hadar_release as release
 from . import experimental_plan_intake as intake
 from . import hadar_release_observation as observation
@@ -26,6 +29,7 @@ from .experimental_source_archive import ReadOnlySourceArchive
 from .hadar_release_state import HadarTradingState
 from .request_budget import Budget, TICKETS
 from .test_hadar_release import ADDRESS, CI, DeliveryPostgresFixture, FENCE, KEY, RawVenue, SOURCE_TIME
+from .test_hype_watch_execution import hype_alert
 
 MOCK_KEY = 'ae' * 32
 
@@ -36,11 +40,16 @@ class MockHyperliquid(RawVenue):
         super().__init__()
         self.agent = Account.from_key(MOCK_KEY).address.lower()
         self.book, self.fills, self.sent = {}, [], []
+        self.first_oid = 100
+        self.size_decimals = {}
+        self.funding = []
         self.lose_reply = False
         self.reject_next = False
         self.repeat_fill_history = False
         self.before_read = None
         self.deltas = {}
+        self.short_limits = None
+        self.position_time = None
 
     def connection(self, host, timeout):
         assert host == 'api.hyperliquid.xyz' and timeout == 4
@@ -75,6 +84,10 @@ class MockHyperliquid(RawVenue):
             assert user == ADDRESS and payload.get('aggregateByTime') is False
             rows = [fill for fill in self.fills if payload['startTime'] <= fill['time'] <= payload['endTime']]
             return 200, rows + rows if self.repeat_fill_history else rows
+        if kind == 'userFunding':
+            assert user == ADDRESS
+            return 200, [row for row in self.funding
+                         if payload['startTime'] <= row['time'] <= payload['endTime']]
         if kind == 'frontendOpenOrders':
             assert user == ADDRESS
             return 200, [row['order'] for row in self.book.values() if row['status'] == 'open']
@@ -87,8 +100,17 @@ class MockHyperliquid(RawVenue):
                 positions[coin] = str(Decimal(positions.get(coin, '0')) + Decimal(qty))
             original = super().read(kind, user=user)
             original['assetPositions'] = [dict(position=dict(coin=coin, szi=qty)) for coin, qty in positions.items()]
+            original['time'] = self.position_time if self.position_time is not None else self.now()
             return 200, original
-        return 200, super().read(kind, user=user, coin=payload.get('coin'))
+        result = super().read(kind, user=user, coin=payload.get('coin'))
+        if kind == 'metaAndAssetCtxs':
+            for asset in result[0]['universe']:
+                asset['szDecimals'] = self.size_decimals.get(asset['name'], asset['szDecimals'])
+        if kind == 'activeAssetData' and self.short_limits is not None:
+            result['maxTradeSzs'][1], result['availableToTrade'][1] = self.short_limits
+        if kind == 'spotClearinghouseState' and self.short_limits is not None:
+            result['balances'][0]['hold'] = '0'
+        return 200, result
 
     def exchange(self, body):
         action = body['action']
@@ -110,7 +132,7 @@ class MockHyperliquid(RawVenue):
         else:
             assert kind == 'order'
             wire = action['orders'][0]
-        oid = len(self.book) + 100
+        oid = self.first_oid + len(self.book)
         self.add_order(oid, wire)
         if self.lose_reply:
             self.lose_reply = False
@@ -141,7 +163,8 @@ class MockHyperliquid(RawVenue):
         row['sz'] = str(remaining)
         envelope.update(status='open' if remaining else 'filled', statusTimestamp=self.now())
         self.fills.append(dict(coin=row['coin'], oid=oid, tid=len(self.fills)+1, sz=quantity,
-            px=row['limitPx'], side=row['side'], time=self.now(), fee='0.01', feeToken='USDC'))
+            px=row['limitPx'], side=row['side'], time=self.now(), fee='0.01', feeToken='USDC',
+            closedPnl='0'))
 
 
 class ReleaseConfigTests(unittest.TestCase):
@@ -202,6 +225,267 @@ class ProductionPathTests(DeliveryPostgresFixture):
     def live_exits(self):
         return {row['order']['orderType']: row['order'] for row in self.venue.book.values()
                 if row['status'] == 'open' and row['order']['reduceOnly']}
+
+    def late_hype_signal(self, cycle):
+        reference = SOURCE_TIME + 60_000
+        signal = hype_alert(reference=reference, approved=reference + 50_128, cycle=cycle)
+        self.venue.now_ms = reference + 52_260
+        self.publish(signal)
+        self.assertEqual(self.http.tick()['delivered'], 1)
+        deadline = contract.moment_ms(signal['expires_at'])
+        self.venue.now_ms = deadline - 4_448
+        return signal, deadline
+
+    def test_hype_enters_once_after_slow_final_read_within_original_window(self):
+        signal, deadline = self.late_hype_signal('slow-final-read')
+        collect = self.service.worker.venue.collect
+
+        def delayed_final_read(state):
+            if any(r['phase'] == 'OUTCOME_UNKNOWN' for r in state['requests'].values()):
+                self.venue.now_ms += 3_600
+            return collect(state)
+
+        with patch.object(self.service.worker.venue, 'collect', side_effect=delayed_final_read):
+            result = self.service.tick()
+
+        self.assertEqual(result.get('operation'), 'ENTRY', result)
+        self.assertEqual(self.deliver_direct(signal)['status'], 'DUPLICATE')
+        self.assertEqual(len(self.venue.sent), 1)
+        sent = self.venue.sent[0]
+        self.assertEqual(sent['at'], deadline - 846)
+        self.assertEqual(sent['expires'], deadline)
+        self.assertEqual(sent['action']['orders'][0]['t'], {'limit': {'tif': 'Ioc'}})
+
+    def test_hype_recovers_signer_read_and_reconciles_lost_reply_with_partial_protection(self):
+        reference = contract.moment_ms('2026-12-16T20:09:00+00:00')
+        signal = hype_alert(reference=reference, approved=reference + 29_500, cycle='signer-incident')
+        signal.update(entry='62.99', stop='64.2498', take_profit='61.7302')
+        signal['proof']['reference_price'] = signal['entry']
+        signal['occurrence_id'] = contract.occurrence_id(signal)
+        contract.validate(signal)
+        self.venue.mark = signal['entry']
+        self.venue.now_ms = reference + 30_694
+        self.publish(signal)
+        self.assertEqual(self.http.tick()['delivered'], 1)
+        self.store.discover_closed_trades()
+        self.store.mutate(lambda state: state[compounding.LEDGER]['portfolios'][signal['rule_id']]
+                          .update(balance_usd='110.31', revision=1))
+        self.venue.now_ms = reference + 36_656
+        reads = []
+
+        def lose_first_role_read(kind):
+            if kind == 'userRole':
+                reads.append(self.venue.now())
+                if len(reads) == 1:
+                    self.venue.now_ms = reference + 41_153
+                    raise TimeoutError('simulated signer role read timeout')
+
+        self.venue.before_read = lose_first_role_read
+        self.venue.lose_reply = True
+        self.assertEqual(self.service.tick()['status'], 'OUTCOME_UNKNOWN_RECONCILIATION_REQUIRED')
+        self.assertEqual(len(reads), 2)
+        sent, = self.venue.sent
+        order, = sent['action']['orders']
+        self.assertEqual((order['s'], order['t']), ('4.37', {'limit': {'tif': 'Ioc'}}))
+        self.assertLess(sent['at'], reference + 60_000)
+        request, = self.store.load()['requests'].values()
+        self.assertEqual(request['phase'], 'OUTCOME_UNKNOWN')
+        self.assertEqual(self.venue.book[100]['order']['cloid'], order['c'])
+
+        self.venue.before_read = None
+        self.venue.fill(100, '2.12')
+        self.venue.close(100)  # An IOC's unfilled remainder is canceled by the venue.
+        self.service = self.open_execution()
+        self.assertEqual(self.deliver_direct(signal)['status'], 'DUPLICATE')
+        self.settle(4)
+        self.assertEqual(self.store.load()['requests'][request['request_id']]['observed_oid'], '100')
+        self.assertEqual({kind: row['sz'] for kind, row in self.live_exits().items()},
+                         {'Stop Market': '2.12', 'Take Profit Limit': '2.12'})
+        self.assertEqual(sum(order.get('r') is False for write in self.venue.sent
+                             for order in write['action'].get('orders', ())), 1)
+
+    def test_hype_full_fill_after_signer_http_503_gets_two_exact_protections(self):
+        _, deadline = self.late_hype_signal('signer-upstream-unavailable')
+        calls = []
+        handle = self.venue.handle
+
+        def temporary_unavailable(path, payload):
+            if payload.get('type') == 'userRole' and not calls:
+                calls.append(payload)
+                return 503, {'error': 'simulated outage'}
+            return handle(path, payload)
+
+        with patch.object(self.venue, 'handle', side_effect=temporary_unavailable):
+            self.assertEqual(self.service.tick()['operation'], 'ENTRY')
+        sent, = self.venue.sent
+        self.assertLess(sent['at'], deadline)
+        quantity = sent['action']['orders'][0]['s']
+        self.venue.fill(100, quantity)
+        self.settle(4)
+        self.assertEqual({kind: row['sz'] for kind, row in self.live_exits().items()},
+                         {'Stop Market': quantity, 'Take Profit Limit': quantity})
+        self.assertEqual(len(self.venue.sent), 3)
+
+    def test_hype_signer_link_recovery_at_deadline_does_not_send(self):
+        signal, deadline = self.late_hype_signal('signer-recovers-too-late')
+        reads = []
+
+        def recover_at_deadline(kind):
+            if kind != 'userRole':
+                return
+            reads.append(self.venue.now())
+            if len(reads) == 1:
+                self.venue.now_ms = deadline - 100
+                raise TimeoutError('simulated signer role read timeout')
+            self.venue.now_ms = deadline
+
+        self.venue.before_read = recover_at_deadline
+        self.assertEqual(self.service.tick()['status'], 'CANCELED_BEFORE_TRANSPORT')
+        request, = self.store.load()['requests'].values()
+        self.assertEqual(request['unsent_reason'], 'HADAR_DURABLE_REQUEST_EXPIRED')
+        self.assertEqual(request['proposal']['source_expires_at'], signal['expires_at'])
+        self.assertNotIn('hadar_signature_claim', request)
+        self.settle(2)
+        self.assertEqual(len(reads), 2)
+        self.assertFalse(self.venue.sent)
+
+    def test_signer_role_rate_limit_preserves_backoff_before_any_send(self):
+        self.late_hype_signal('signer-rate-limit')
+        reads = []
+        self.venue.before_read = lambda kind: reads.append(kind)
+        self.venue.rate_limit = 'userRole'
+        self.assertEqual(self.service.tick()['status'], 'CANCELED_BEFORE_TRANSPORT')
+        request, = self.store.load()['requests'].values()
+        self.assertEqual(request['unsent_reason'], 'HADAR_SIGNER_LINK_HTTP_429')
+        self.assertGreater(self.service.worker.venue.observer.retry_at, self.venue.now())
+        self.assertEqual(reads.count('userRole'), 1)
+        self.assertFalse(self.venue.sent)
+
+    def test_persistent_signer_link_transport_error_is_certified_unsent(self):
+        self.late_hype_signal('signer-transport-unavailable')
+        reads = []
+
+        def unavailable(kind):
+            if kind == 'userRole':
+                reads.append(kind)
+                raise TimeoutError('simulated signer network failure')
+
+        self.venue.before_read = unavailable
+        self.assertEqual(self.service.tick()['status'], 'CANCELED_BEFORE_TRANSPORT')
+        request, = self.store.load()['requests'].values()
+        self.assertTrue(request['certified_unsent'])
+        self.assertEqual(request['unsent_reason'], 'HADAR_SIGNER_LINK_TRANSPORT_UNAVAILABLE')
+        self.assertNotIn('hadar_signature_claim', request)
+        self.assertEqual(len(reads), 2)
+        self.assertFalse(self.venue.sent)
+
+    def accept_xrp_incident_order(self):
+        reference = contract.moment_ms('2026-12-16T20:08:00+00:00')
+        signal = selected_formula_alert('xrp_liquidity_inverse', reference_ms=reference,
+            approved_ms=reference + 18_776, cycle='xrp-pending-incident')
+        signal.update(entry='0.734236212389897555250', stop='0.7419667376840129172488756162',
+            take_profit='0.7234256641704311558859167439', original_target='0.72177')
+        signal['policy']['cancel_before_fill_price'] = '0.72177'
+        signal['proof'].update(reference_price='0.73187', source_target='0.74197')
+        signal['occurrence_id'] = contract.occurrence_id(signal)
+        contract.validate(signal)
+        self.venue.mark = '0.73187'
+        self.venue.first_oid = 636732820991
+        self.venue.size_decimals['XRP'] = 0
+        self.venue.short_limits = '10000', '100'
+        self.venue.max_size = '10000'
+        self.venue.now_ms = reference + 20_000
+        self.publish(signal)
+        self.assertEqual(self.http.tick()['delivered'], 1)
+        self.venue.now_ms = reference + 29_000
+        result = self.service.tick()
+        self.assertEqual(result.get('operation'), 'ENTRY', (result, self.store.load().get('entry_blocked')))
+        order, = self.venue.sent[0]['action']['orders']
+        self.assertEqual((order['p'], order['s'], order['t']), ('0.73424', '646', {'limit': {'tif': 'Gtc'}}))
+        self.venue.now_ms = contract.moment_ms(signal['expires_at']) + 1
+        self.service.tick()
+        self.assertEqual(len(self.venue.sent), 1)
+        self.assertEqual(self.venue.book[self.venue.first_oid]['status'], 'open')
+        return signal
+
+    def test_xrp_pending_order_cancels_when_original_price_condition_is_met(self):
+        signal = self.accept_xrp_incident_order()
+        self.venue.mark = signal['policy']['cancel_before_fill_price']
+        self.assertEqual(self.service.tick()['operation'], 'CANCEL')
+        self.assertEqual(self.venue.sent[-1]['action']['cancels'][0]['o'], self.venue.first_oid)
+        self.settle(2)
+        self.assertEqual(self.venue.book[self.venue.first_oid]['status'], 'canceled')
+        self.assertEqual(len(self.venue.sent), 2)
+
+    def test_xrp_pending_order_cancels_at_its_own_deadline(self):
+        signal = self.accept_xrp_incident_order()
+        self.venue.now_ms = contract.pending_entry_deadline(signal) - 1
+        self.assertEqual(self.service.tick()['status'], 'OBSERVED_NO_ACTION')
+        self.venue.now_ms += 1
+        self.assertEqual(self.service.tick()['operation'], 'CANCEL')
+        self.assertEqual(self.venue.sent[-1]['action']['cancels'][0]['o'], self.venue.first_oid)
+        self.assertEqual(self.venue.book[self.venue.first_oid]['status'], 'canceled')
+
+    def test_hype_does_not_send_when_original_window_closes_after_budget_admission(self):
+        signal, deadline = self.late_hype_signal('expires-during-transport')
+        acquire = self.service.worker.venue.budget.acquire
+
+        def reach_source_deadline(path, body, **kwargs):
+            permit = acquire(path, body, **kwargs)
+            if path == '/exchange':
+                self.venue.now_ms = deadline
+            return permit
+
+        with patch.object(self.service.worker.venue.budget, 'acquire', side_effect=reach_source_deadline):
+            self.assertEqual(self.service.tick()['status'], 'CANCELED_BEFORE_TRANSPORT')
+        state = self.store.load()
+        request, = state['requests'].values()
+        self.assertEqual(request['proposal']['source_expires_at'], signal['expires_at'])
+        self.assertEqual(request['unsent_reason'], 'HADAR_ENTRY_AUTHORITY_NOT_CURRENT')
+        self.assertTrue(request['certified_unsent'])
+        self.assertFalse(self.venue.sent)
+
+    def test_slow_protection_reads_keep_both_exits_working_while_entries_are_disabled(self):
+        signal = self.publish_next()
+        self.assertEqual(self.service.tick().get('operation'), 'ENTRY')
+        self.venue.fill(100, '1')
+        self.env[release.ENTRY_ENV] = 'false'
+        self.advance_past_budget_window()
+        check_lane = self.service.worker.venue._check_live_lane
+
+        def delayed_protection_read(state, proposal):
+            self.assertNotEqual(proposal['operation'], 'ENTRY')
+            check_lane(state, proposal)
+            self.venue.now_ms += 1_400
+
+        with patch.object(self.service.worker.venue, '_check_live_lane', side_effect=delayed_protection_read):
+            first, second, _ = self.settle(3)
+
+        self.assertEqual(first.get('operation'), 'CREATE_EXIT', first)
+        self.assertEqual(second.get('operation'), 'CREATE_EXIT', second)
+        self.assertEqual(len(self.venue.sent), 3)
+        exits = self.live_exits()
+        self.assertEqual({name: row['sz'] for name, row in exits.items()},
+                         {'Stop Market': '1', 'Take Profit Limit': '1'})
+        trade = self.store.load()['trades'][signal['occurrence_id']]
+        self.assertEqual(trade['executed_quantities']['entry_filled'], '1')
+        self.assertEqual(trade['executed_quantities']['position_open'], '1')
+        self.assertTrue(all(trade['orders'][str(row['oid'])]['status'] == 'OPEN' for row in exits.values()))
+
+    def test_expired_exchange_budget_permit_is_definitely_unsent(self):
+        self.publish_next()
+        acquire = self.service.worker.venue.budget.acquire
+
+        def expired_exchange_permit(path, body, **kwargs):
+            permit = acquire(path, body, **kwargs)
+            return replace(permit, _deadline_ns=0) if path == '/exchange' else permit
+
+        with patch.object(self.service.worker.venue.budget, 'acquire', side_effect=expired_exchange_permit):
+            self.assertEqual(self.service.tick()['status'], 'CANCELED_BEFORE_TRANSPORT')
+        request, = self.store.load()['requests'].values()
+        self.assertTrue(request['certified_unsent'])
+        self.assertTrue(request.get('hadar_signature_claim'))
+        self.assertFalse(self.venue.sent)
 
     def long_signal(self, symbol):
         rule = next(rule for _, rule, coin, _ in HADAR_SUPPORTED_LONGS if coin == symbol)
@@ -373,6 +657,155 @@ class ProductionPathTests(DeliveryPostgresFixture):
         self.assertEqual(self.store.load()['simulation_market_blocks'][_lane(ADDRESS, 'XRP')],
                          'MANUAL_OR_UNATTRIBUTED_MARKET_ACTIVITY')
 
+    def test_manual_xrp_close_releases_new_signal_after_two_fresh_observations(self):
+        signal = formula_alert('r2732', approved_ms=SOURCE_TIME + 60_000)
+        terms = r2732_message(entry=.76734, decision_ms=SOURCE_TIME)
+        signal.update({k: terms[k] for k in ('entry', 'stop', 'take_profit', 'policy')})
+        signal['occurrence_id'] = contract.occurrence_id(signal)
+        cid = signal['occurrence_id']
+        lane = _lane(ADDRESS, 'XRP')
+        self.venue.mark, self.venue.max_size = '.76767', '3500'
+        self.venue.short_limits, self.venue.margin = ('3500', '200'), '200'
+        self.publish(signal)
+        self.assertEqual(self.http.tick()['delivered'], 1)
+        result = self.service.tick()
+        self.assertEqual(result.get('operation'), 'ENTRY', (result, self.store.load().get('entry_blocked')))
+        entry = self.venue.book[100]
+        for qty, px in (('564', '.76768'), ('303', '.76767'), ('435', '.76767')):
+            self.venue.fill(100, qty)
+            self.venue.fills[-1]['px'] = px
+        self.venue.fills[-1]['fee'] = '.843343'
+        self.venue.funding.append(dict(time=self.venue.now()+1, hash='0x'+'a'*64,
+            delta=dict(type='funding', coin='XRP', szi='-1302', usdc='-.107875')))
+        if entry['status'] == 'open':
+            self.venue.close(100)
+        self.settle(3)
+        self.assertEqual(self.store.load()['snapshots'][lane]['position_quantity'], '-1302')
+        self.assertEqual(len(self.live_exits()), 2)
+        sent = len(self.venue.sent)
+        self.venue.now_ms += 4_000
+        for order in self.live_exits().values():
+            envelope = self.venue.book[order['oid']]
+            envelope.update(status='reduceOnlyCanceled', statusTimestamp=self.venue.now())
+        for qty, px, pos in (('580', '.75706', '-1302'), ('91', '.75707', '-722'),
+                             ('631', '.75707', '-631')):
+            self.venue.fills.append(dict(coin='XRP', oid=635326283217, tid=len(self.venue.fills)+1,
+                sz=qty, px=px, side='B', time=self.venue.now(), fee='.01', feeToken='USDC',
+                dir='Close Short', startPosition=pos, closedPnl='13.812208' if qty == '631' else '0'))
+        self.venue.position_time = self.venue.now() - 198
+        self.venue.deltas['XRP'] = '-1302'
+        self.venue.now_ms += 10
+        self.service.tick()
+        stale = self.store.load()
+        self.assertEqual(stale['trades'][cid]['phase'], 'OPEN')
+        self.assertIn(lane, stale['simulation_market_blocks'])
+        self.venue.position_time = None
+        del self.venue.deltas['XRP']
+        self.service.tick()
+        self.assertEqual(self.store.load()['trades'][cid]['phase'], 'OPEN')
+        self.service.tick()  # The same timestamp is never a second observation.
+        self.assertEqual(self.store.load()['trades'][cid]['phase'], 'OPEN')
+        self.venue.now_ms += 1
+        self.service = self.open_execution()
+        self.service.tick()
+        closed = self.store.load()
+        self.assertEqual(closed['trades'][cid]['phase'], 'MANUALLY_CLOSED')
+        self.assertNotIn(lane, closed['simulation_market_blocks'])
+        self.assertEqual(len(self.venue.sent), sent)
+        # The exchange test clock jumps a minute. Age PostgreSQL budget admissions
+        # as well, since the budget uses the database clock.
+        self.venue.now_ms += 70_000
+        with self.journal._transaction() as conn:
+            conn.execute(f"UPDATE {TICKETS} SET admitted_at = admitted_at - interval '70 seconds'")
+        self.assertEqual(self.service.tick(), {})
+        archived = self.store.archive_record(cid)['trade']
+        self.assertEqual(archived['phase'], 'MANUALLY_CLOSED')
+        self.assertEqual(Decimal(archived['settlement']['net_usd']), Decimal('12.810990'))
+        from .hadar_compounding import risk_for
+        self.assertEqual(Decimal(risk_for(self.store.load(), signal['rule_id'])['planned_usd']),
+                         Decimal('5.6405495'))
+        fills = [f for f in archived['manual_closure_snapshot']['fills'] if f['oid'] == '635326283217']
+        self.assertEqual(sum(Decimal(f['quantity']) for f in fills), Decimal(1302))
+        inverse = self.short('xrp_liquidity_inverse', 'independent-risk')
+        self.assertEqual(Decimal(risk_for(self.store.load(), inverse['rule_id'])['planned_usd']), Decimal(5))
+        next_decision = SOURCE_TIME + 900_000
+        self.venue.now_ms = next_decision + 70_000
+        fresh = formula_alert('r2732', approved_ms=next_decision + 60_000)
+        terms = r2732_message(entry=.76734, decision_ms=next_decision)
+        fresh.update({k: terms[k] for k in ('entry', 'stop', 'take_profit', 'policy')})
+        fresh['occurrence_id'] = contract.occurrence_id(fresh)
+        self.publish(fresh)
+        self.assertEqual(self.http.tick()['delivered'], 1)
+        result = self.service.tick()
+        self.assertEqual(result.get('operation'), 'ENTRY', (result, self.store.load().get('entry_blocked')))
+        self.assertEqual(len(self.venue.sent), sent+1)
+        next_trade = self.store.load()['trades'][fresh['occurrence_id']]
+        self.assertEqual(Decimal(next_trade['simulation_risk']['planned_usd']), Decimal('5.6405495'))
+        placed_risk = Decimal(next_trade['quantity']) * abs(
+            Decimal(next_trade['prices']['stop']) - Decimal(next_trade['prices']['entry']))
+        self.assertGreater(placed_risk, Decimal(5))
+        self.assertLessEqual(placed_risk, Decimal('5.6405495'))
+        self.settle(2)
+        self.assertEqual(len(self.venue.sent), sent+1)
+
+    def test_partial_manual_close_stays_open_and_does_not_block_sol(self):
+        signal = self.publish_next('xrp_liquidity_inverse', 'open-xrp')
+        self.assertEqual(self.service.tick()['operation'], 'ENTRY')
+        self.venue.fill(100, '2')
+        self.settle(3)
+        self.assertEqual(len(self.live_exits()), 2)
+        self.venue.now_ms += 2
+        self.venue.fills.append(dict(coin='XRP', oid=635326283217, tid=len(self.venue.fills)+1,
+            sz='1', px='99', side='B', time=self.venue.now(), fee='.01', feeToken='USDC',
+            dir='Close Short', startPosition='-2'))
+        self.venue.now_ms += 70_000
+        with self.journal._transaction() as conn:
+            conn.execute(f"UPDATE {TICKETS} SET admitted_at = admitted_at - interval '70 seconds'")
+        xrp = self.publish_next('xrp_liquidity_inverse', 'xrp-after-partial')
+        sol = selected_formula_alert('sol_sff1361',
+            reference_ms=SOURCE_TIME + 120_000, cycle='sol-during-partial')
+        self.publish(sol)
+        self.assertEqual(self.http.tick()['delivered'], 1)
+        result = self.service.tick()
+        self.assertEqual(result.get('operation'), 'ENTRY', (result, self.store.load().get('entry_blocked')))
+        state = self.store.load()
+        self.assertEqual(state['hadar_compounding']['portfolios'][signal['rule_id']]['balance_usd'], '100')
+        self.assertEqual(state['trades'][signal['occurrence_id']]['phase'], 'OPEN')
+        self.assertEqual(state['entry_blocked'][xrp['occurrence_id']],
+                         'HADAR_MANUAL_CLOSE_POSITION_NOT_FLAT')
+        self.assertNotIn(xrp['occurrence_id'], state['trades'])
+        self.assertIn(sol['occurrence_id'], state['trades'])
+        self.assertIsNone(self.store.archive_record(signal['occurrence_id']))
+        self.assertEqual(len(self.live_exits()), 2)
+
+    def test_backfills_archived_loss_once_then_sizes_next_sol_entry(self):
+        old = self.short('sol_sff1361', 'before-compounding')
+        cid = old['occurrence_id']
+        older = self.venue.now() - 50_000
+        with self.store._history_transaction() as (db, _, save):
+            db.insert(dict(occurrence_id=cid, source={}, snapshots={}, trade=dict(
+                cid=cid, source=old, phase='CLOSED', account=ADDRESS, symbol='SOL', side='SHORT', orders={},
+                entry_fills={'hl:1': dict(order_id='200', at_ms=older, quantity='1', price='100')},
+                exit_fills={'hl:2': dict(order_id='201', at_ms=older+50, quantity='1', price='101')})))
+            save()
+        common = dict(coin='SOL', sz='1', fee='0.01', feeToken='USDC')
+        self.venue.fills.extend([
+            dict(common, oid=200, tid=1, side='A', px='100', time=older, closedPnl='0'),
+            dict(common, oid=201, tid=2, side='B', px='101', time=older+50, closedPnl='-1')])
+        self.assertEqual(self.service.tick(), {})
+        self.assertEqual(self.service.tick(), {})
+        self.service = self.open_execution()
+        self.assertEqual(self.service.tick(), {})
+        ledger = self.store.load()['hadar_compounding']
+        self.assertEqual(ledger['portfolios'][old['rule_id']], dict(balance_usd='98.98', revision=1))
+        self.assertEqual(Decimal(ledger['backfill_receipts'][cid]['net_usd']), Decimal('-1.02'))
+        fresh = self.publish_next('sol_sff1361', 'after-compounding')
+        result = self.service.tick()
+        self.assertEqual(result.get('operation'), 'ENTRY', result)
+        trade = self.store.load()['trades'][fresh['occurrence_id']]
+        self.assertEqual(Decimal(trade['simulation_risk']['planned_usd']), Decimal('4.949'))
+        self.assertEqual(len(self.venue.sent), 1)
+
     def test_rate_limit_and_stale_data_cannot_refresh_the_entry_window(self):
         signal = self.publish_next()
         self.venue.rate_limit = 'frontendOpenOrders'
@@ -400,6 +833,7 @@ class ProductionPathTests(DeliveryPostgresFixture):
         self.assertEqual(self.service.tick()['status'], 'CANCELED_BEFORE_TRANSPORT')
         state = self.store.load()
         self.assertEqual(state['entry_blocked'][signal['occurrence_id']], 'API_WALLET_ACCOUNT_MISMATCH')
+        self.assertEqual(self.venue.attempts.count('userRole'), 1)
         self.assertFalse(self.venue.sent)
 
     def test_rejected_stop_uses_public_no_order_proof_before_recovery(self):

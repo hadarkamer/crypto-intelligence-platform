@@ -97,6 +97,10 @@ def _eligible(state, cid, now, *, require_settlement=True):
         return deadline is not None and now >= contract.moment_ms(deadline)
     if trade['phase'] not in FINAL or trade.get('pending_notifications') or trade.get('pending_actions'):
         return False
+    if require_settlement and 'hadar_compounding' in state and not trade.get('settlement'):
+        from .hadar_compounding import tracked
+        if tracked(state, trade):
+            return False
     if trade['phase']=='MANUALLY_CLOSED':
         from .experimental_external_activity import closure_verified
         operational = external.operationally_closed(trade)

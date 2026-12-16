@@ -102,8 +102,11 @@ def _project_rows(state):
             row.update(management_mode=manual['status'],historical_bot_remaining_quantity=row['remaining_quantity'],
                 remaining_quantity=None,actual_position_quantity=manual.get('actual_position_quantity'),
                 actual_position_observed_at_ms=manual.get('observed_at_ms'),
-                gross_pnl_before_costs=None,net_pnl=None,net_pnl_status='EXTERNAL_ACTIVITY_UNALLOCATED',
                 automatic_position_management=False)
+            if trade.get('settlement'):
+                row['gross_pnl_before_costs'] = trade['settlement']['gross_usd']
+            else:
+                row.update(gross_pnl_before_costs=None, net_pnl=None, net_pnl_status='EXTERNAL_ACTIVITY_UNALLOCATED')
             if trade['phase']=='MANUALLY_CLOSED':
                 from .experimental_external_activity import closure_verified
                 if not closure_verified(trade):raise ReportError('MANUAL_CLOSURE_NOT_VERIFIED')

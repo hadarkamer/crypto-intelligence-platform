@@ -114,7 +114,10 @@ def market_view(state, snapshot):
             external_orders.append(order)
     bot_position = sum((life.number(fill['quantity'], positive=True)
                         * (1 if order['wire_order']['b'] else -1)
-                        for order in owned for fill in order['fills']), Decimal(0))
+                        for order in owned
+                        if state['trades'][cloids[order['cloid']]['proposal']['card_id']]['phase']
+                        != external.MANUAL_CLOSED
+                        for fill in order['fills']), Decimal(0))
     since = [request['attempt_at_ms'] for request in cloids.values()
              if request['proposal']['symbol'] == symbol and
              state['trades'][request['proposal']['card_id']]['phase']

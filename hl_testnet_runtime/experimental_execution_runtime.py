@@ -665,6 +665,9 @@ class IsolatedExecutionRuntime:
     _r2732_initial = staticmethod(r2732_entry.initial)
     _r2732_admission = staticmethod(r2732_entry.entry_admission)
 
+    def _scoped_risk(self, state, source):
+        return accounts.risk_snapshot(state, source)
+
     def _admit(self, state, cid, context, now, *, risk_snapshot=None):
         source = state['sources'][cid]; msg = source['source']
         if contract.entry_retirement_required(msg):
@@ -706,8 +709,9 @@ class IsolatedExecutionRuntime:
         entry_risk = None
         risk_budget = budget()
         if scoped:
-            entry_risk = accounts.risk_snapshot(state, msg)
-            risk_budget = _number(entry_risk['planned_usd'])
+            from .formula_accounting import validate_risk
+            entry_risk = self._scoped_risk(state, msg)
+            risk_budget = validate_risk(entry_risk, msg['rule_id'])
         elif approved and state.get('domain') == 'mainnet':
             from . import formula_accounting as accounting
             if risk_snapshot is not None:
@@ -949,6 +953,12 @@ class IsolatedExecutionRuntime:
     def _reconcile_rejections(self, state, context, now):
         """A venue with definitive rejection observations may settle them here."""
 
+    def _transport_admission(self, request, *, decision_at_ms, deadline_ms):
+        permit = _Permit(self.venue.now, decision_at_ms, deadline_ms=deadline_ms)
+        admission = wire.TransportAdmission(request['proposal'], permit)
+        admission.bind(request)
+        return admission
+
     def run_once(self, *, entries_enabled=True):
         """One observed cycle; entry halt never disables existing protection."""
         history_ok=self._compact_history()
@@ -999,8 +1009,7 @@ class IsolatedExecutionRuntime:
         if not self.store.mutate(final_check):
             return dict(status='CANCELED_BEFORE_TRANSPORT',**readiness())
         deadline = contract.moment_ms(request['proposal']['source_expires_at']) if scoped_entry else None
-        admission=wire.TransportAdmission(request['proposal'], _Permit(self.venue.now, now, deadline_ms=deadline))
-        admission.bind(request)
+        admission = self._transport_admission(request, decision_at_ms=now, deadline_ms=deadline)
         try:
             reply=wire.send_admitted(self.venue,request,admission)
         except Exception as exc:
@@ -1086,7 +1095,9 @@ class IsolatedExecutionRuntime:
                 or evidence['action_headroom'] < roles.ENTRY_ACTION_HEADROOM):
             return 'WAITING_FOR_FRESH_ACCOUNT_OBSERVATION'
         try:
-            risk = accounts.risk_snapshot(state, source)
+            risk = self._scoped_risk(state, source)
+            if risk != state['trades'][cid].get('simulation_risk'):
+                return 'FINAL_SIMULATION_RISK_CHANGED'
             boundary._source(source, current, now, entry=False)
             prepared, action = boundary._terms(request, source, context['metadata'], formula_risk=risk)
             mark = _number(self._mark(proposal, context, now)['mark_price'])

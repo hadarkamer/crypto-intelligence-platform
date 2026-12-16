@@ -80,3 +80,30 @@ class HadarTradingState(HadarReadinessState):
     domain = 'mainnet'
     schema = 'hl_hadar_execution_v1'
     lock = 1729048492
+
+    def discover_closed_trades(self):
+        from . import hadar_compounding as compounding
+        from .experimental_execution_archive import _checked
+
+        with self._history_transaction() as (db, state, save):
+            ledger = state.setdefault(compounding.LEDGER, dict(
+                ready=False, cursor='', backfill_pending={}, backfill_receipts={},
+                portfolios={row[1]: dict(balance_usd=state['account_policy']['allocation_usd'], revision=0)
+                            for row in state['account_policy']['roster']}))
+            if ledger['ready']:
+                return
+            table = db.table('history')
+            rows = db.execute(f'SELECT occurrence_id,value,checksum FROM {table} '
+                              'WHERE occurrence_id>? ORDER BY occurrence_id LIMIT 32',
+                              (ledger['cursor'],)).fetchall()
+            for cid, value, checksum in rows:
+                trade = _checked(value, checksum)['trade']
+                if trade and compounding.tracked(state, trade):
+                    keys = ('cid', 'account', 'symbol', 'side', 'phase', 'entry_fills', 'exit_fills',
+                            'manual_closure', 'manual_closure_snapshot')
+                    ledger['backfill_pending'][cid] = {
+                        **{key: trade[key] for key in keys if key in trade},
+                        'source': {'rule_id': trade['source']['rule_id']}}
+                ledger['cursor'] = cid
+            ledger['ready'] = len(rows) < 32
+            save()

@@ -3,6 +3,7 @@ from collections import defaultdict
 from decimal import Decimal
 
 from . import card_lifecycle as life, card_sync_evidence as evidence
+from . import experimental_external_activity as external
 from . import filled_quantity_dispatch as wire
 from .experimental_execution_evidence import rejected_without_order
 from .experimental_execution_runtime import FINAL, TERMINAL, _lane
@@ -16,6 +17,7 @@ def _filled_rows(reader, account, requests, end):
     by_id = {}
     for row in raw:
         fill = evidence.normalize_fill(row, account, row['coin'], start, end)
+        fill.update(direction=row.get('dir'), start_position=row.get('startPosition'))
         if by_id.setdefault(fill['fill_id'], fill) != fill:
             raise evidence.SyncError('FILL_FACT_CHANGED')
     grouped = defaultdict(list)
@@ -125,6 +127,87 @@ def _reconcile_lane(state, reader, snapshot, requests, inventory, fills, now):
     return {**snapshot, 'orders': [*observed.values(), *external.values()]}, rejected
 
 
+def _manual_close(state, snapshot, requests, sample):
+    """Identify a complete, external close of the one active bot position."""
+    symbol, account = snapshot['symbol'], snapshot['account']
+    trades = [t for t in state['trades'].values() if t['account'] == account
+              and t['symbol'] == symbol and t['phase'] not in FINAL]
+    if not trades:
+        return (), None
+    rows = snapshot['orders']
+    if len(trades) != 1:
+        return (), 'HADAR_MANUAL_CLOSE_MULTIPLE_ACTIVE_TRADES'
+    trade = trades[0]
+    entries = trade['entry_fills']
+    if not entries:
+        return (), None
+    start = min(f['at_ms'] for f in entries.values())
+    unowned = [f for row in rows if row['cloid'] is None for f in row['fills'] if f['at_ms'] >= start]
+    side, direction = ('B', 'Close Short') if trade['side'] == 'SHORT' else ('A', 'Close Long')
+    if life.number(snapshot['position_quantity'], signed=True):
+        if any(f['direction'] == direction and f['side'] == side for f in unowned):
+            return (), 'HADAR_MANUAL_CLOSE_POSITION_NOT_FLAT'
+        return (), None
+    if any(row['status'] not in TERMINAL for row in rows):
+        return (), 'HADAR_MANUAL_CLOSE_INVENTORY_UNRESOLVED'
+    if any(external.request_pending(state, request) for request in requests):
+        return (), 'HADAR_MANUAL_CLOSE_REQUEST_UNRESOLVED'
+    client_ids = {wire.requested_order(r['proposal']['action'])['c'] for r in requests
+                  if r['proposal']['card_id'] == trade['cid']
+                  and r['proposal']['action']['type'] in ('order', 'batchModify')}
+    owned = [row for row in rows if row['cloid'] in client_ids]
+    owned_fills = [f for row in owned for f in row['fills']]
+    position = sum((life.number(f['quantity'], positive=True) * (1 if row['wire_order']['b'] else -1)
+                    for row in owned for f in row['fills']), Decimal(0))
+    if not position:
+        return (), None  # The usual bot-owned lifecycle accounts for this close.
+    if not unowned:
+        return (), 'HADAR_MANUAL_CLOSE_FILLS_MISSING'
+    latest_owned = max(f['at_ms'] for f in owned_fills)
+    venue_at = sample['venue_at']
+    try:
+        if type(venue_at) is not int or any(not latest_owned < f['at_ms'] < min(sample['at'], venue_at)
+                                            or f['direction'] != direction or f['side'] != side
+                                            for f in unowned):
+            raise ValueError()
+        # Fills from one venue match may have the same timestamp. Starting
+        # position reconstructs their order without relying on fill ID order.
+        chain = sorted(unowned, key=lambda f: (f['at_ms'],
+            -abs(life.number(f['start_position'], signed=True))))
+        for fill in chain:
+            if life.number(fill['start_position'], signed=True) != position:
+                raise ValueError()
+            qty = life.number(fill['quantity'], positive=True)
+            if qty > abs(position) or (position < 0) != (side == 'B'):
+                raise ValueError()
+            position += qty if side == 'B' else -qty
+        if position != 0:
+            raise ValueError()
+    except (TypeError, ValueError):
+        return (), 'HADAR_MANUAL_CLOSE_FILL_CHAIN_UNVERIFIED'
+    return chain, None
+
+
+def _manual_observation(state, sample, account, closures):
+    managed = state.get('external_activity', {}).get('human_managed', {})
+    if not (closures or managed):
+        return None
+    at = sample['at']
+    orders = [dict(account=account, symbol=row['coin'], order_id=str(row['oid']),
+                   observed_at_ms=at, status='OPEN', origin='UNATTRIBUTED')
+              for row in sample['raw_open_orders']]
+    fills = [dict({k: v for k, v in fill.items() if k not in ('direction', 'start_position')},
+                  origin='EXTERNAL') for rows in closures.values() for fill in rows]
+    handoffs = {key: dict(account=account, symbol=rows[0]['symbol'], at_ms=rows[0]['at_ms'],
+        reason='EXTERNAL_CLOSE_FILLS', fill_ids=[row['fill_id'] for row in rows])
+        for key, rows in closures.items()}
+    current = dict(account=account, observed_at_ms=at, inventory_at_ms=at, venue_at_ms=sample['venue_at'],
+        positions=sample['positions'], orders=orders, fills=fills, orders_complete=True,
+        positions_complete=True, history_complete=True, history_cursor_ms=at,
+        current_action_symbols=[fact['symbol'] for key, fact in managed.items() if key not in closures])
+    return dict(version=external.VERSION, accounts={account: current}, human_managed=handoffs)
+
+
 def execution_context(store, observer, state, sample, context):
     account, reader = observer.account, observer.public
     requests = defaultdict(list)
@@ -141,7 +224,7 @@ def execution_context(store, observer, state, sample, context):
     end = observer.now()
     fills = _filled_rows(reader, account, active, end)
     inventory = {str(row['oid']): row for row in sample['raw_open_orders']}
-    snapshots, rejected, blocked = [], [], {}
+    snapshots, rejected, blocked, closures, close_reasons = [], [], {}, {}, {}
     for snapshot in context['snapshots']:
         symbol = snapshot['symbol']
         try:
@@ -161,6 +244,12 @@ def execution_context(store, observer, state, sample, context):
                         for f in row['fills']):
                     raise evidence.SyncError('HADAR_ARCHIVED_ORDER_EVIDENCE_CHANGED')
                 row.update(prior)
+            key = _lane(account, symbol)
+            closed, reason = _manual_close(state, lane, requests[symbol], sample)
+            if closed:
+                closures[key] = closed
+            elif reason:
+                close_reasons[key] = reason
         except (ValueError, TypeError, KeyError) as exc:
             if getattr(exc, 'http_status', None) == 429:
                 raise
@@ -168,5 +257,7 @@ def execution_context(store, observer, state, sample, context):
             blocked[_lane(account, symbol)] = 'HADAR_ORDER_OR_FILL_RECONCILIATION_REQUIRED'
         snapshots.append({**lane, 'at_ms': observer.now()})
         rejected.extend(facts)
-    context.update(snapshots=snapshots, unverified_lanes=blocked, rejected_requests=rejected)
+    context.update(snapshots=snapshots, unverified_lanes=blocked, rejected_requests=rejected,
+        manual_closure_observation=_manual_observation(state, sample, account, closures),
+        manual_closure_wait_reasons=close_reasons)
     return context
