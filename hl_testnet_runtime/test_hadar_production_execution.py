@@ -15,6 +15,7 @@ from experimental_execution_fixtures import r2732_message
 from eth_account import Account
 from hyperliquid.utils.signing import recover_agent_or_user_from_l1_action
 
+from . import hadar_compounding as compounding
 from . import hadar_release as release
 from . import experimental_plan_intake as intake
 from . import hadar_release_observation as observation
@@ -39,6 +40,8 @@ class MockHyperliquid(RawVenue):
         super().__init__()
         self.agent = Account.from_key(MOCK_KEY).address.lower()
         self.book, self.fills, self.sent = {}, [], []
+        self.first_oid = 100
+        self.size_decimals = {}
         self.funding = []
         self.lose_reply = False
         self.reject_next = False
@@ -100,6 +103,9 @@ class MockHyperliquid(RawVenue):
             original['time'] = self.position_time if self.position_time is not None else self.now()
             return 200, original
         result = super().read(kind, user=user, coin=payload.get('coin'))
+        if kind == 'metaAndAssetCtxs':
+            for asset in result[0]['universe']:
+                asset['szDecimals'] = self.size_decimals.get(asset['name'], asset['szDecimals'])
         if kind == 'activeAssetData' and self.short_limits is not None:
             result['maxTradeSzs'][1], result['availableToTrade'][1] = self.short_limits
         if kind == 'spotClearinghouseState' and self.short_limits is not None:
@@ -126,7 +132,7 @@ class MockHyperliquid(RawVenue):
         else:
             assert kind == 'order'
             wire = action['orders'][0]
-        oid = len(self.book) + 100
+        oid = self.first_oid + len(self.book)
         self.add_order(oid, wire)
         if self.lose_reply:
             self.lose_reply = False
@@ -249,6 +255,176 @@ class ProductionPathTests(DeliveryPostgresFixture):
         self.assertEqual(sent['at'], deadline - 846)
         self.assertEqual(sent['expires'], deadline)
         self.assertEqual(sent['action']['orders'][0]['t'], {'limit': {'tif': 'Ioc'}})
+
+    def test_hype_recovers_signer_read_and_reconciles_lost_reply_with_partial_protection(self):
+        reference = contract.moment_ms('2026-12-16T20:09:00+00:00')
+        signal = hype_alert(reference=reference, approved=reference + 29_500, cycle='signer-incident')
+        signal.update(entry='62.99', stop='64.2498', take_profit='61.7302')
+        signal['proof']['reference_price'] = signal['entry']
+        signal['occurrence_id'] = contract.occurrence_id(signal)
+        contract.validate(signal)
+        self.venue.mark = signal['entry']
+        self.venue.now_ms = reference + 30_694
+        self.publish(signal)
+        self.assertEqual(self.http.tick()['delivered'], 1)
+        self.store.discover_closed_trades()
+        self.store.mutate(lambda state: state[compounding.LEDGER]['portfolios'][signal['rule_id']]
+                          .update(balance_usd='110.31', revision=1))
+        self.venue.now_ms = reference + 36_656
+        reads = []
+
+        def lose_first_role_read(kind):
+            if kind == 'userRole':
+                reads.append(self.venue.now())
+                if len(reads) == 1:
+                    self.venue.now_ms = reference + 41_153
+                    raise TimeoutError('simulated signer role read timeout')
+
+        self.venue.before_read = lose_first_role_read
+        self.venue.lose_reply = True
+        self.assertEqual(self.service.tick()['status'], 'OUTCOME_UNKNOWN_RECONCILIATION_REQUIRED')
+        self.assertEqual(len(reads), 2)
+        sent, = self.venue.sent
+        order, = sent['action']['orders']
+        self.assertEqual((order['s'], order['t']), ('4.37', {'limit': {'tif': 'Ioc'}}))
+        self.assertLess(sent['at'], reference + 60_000)
+        request, = self.store.load()['requests'].values()
+        self.assertEqual(request['phase'], 'OUTCOME_UNKNOWN')
+        self.assertEqual(self.venue.book[100]['order']['cloid'], order['c'])
+
+        self.venue.before_read = None
+        self.venue.fill(100, '2.12')
+        self.venue.close(100)  # An IOC's unfilled remainder is canceled by the venue.
+        self.service = self.open_execution()
+        self.assertEqual(self.deliver_direct(signal)['status'], 'DUPLICATE')
+        self.settle(4)
+        self.assertEqual(self.store.load()['requests'][request['request_id']]['observed_oid'], '100')
+        self.assertEqual({kind: row['sz'] for kind, row in self.live_exits().items()},
+                         {'Stop Market': '2.12', 'Take Profit Limit': '2.12'})
+        self.assertEqual(sum(order.get('r') is False for write in self.venue.sent
+                             for order in write['action'].get('orders', ())), 1)
+
+    def test_hype_full_fill_after_signer_http_503_gets_two_exact_protections(self):
+        _, deadline = self.late_hype_signal('signer-upstream-unavailable')
+        calls = []
+        handle = self.venue.handle
+
+        def temporary_unavailable(path, payload):
+            if payload.get('type') == 'userRole' and not calls:
+                calls.append(payload)
+                return 503, {'error': 'simulated outage'}
+            return handle(path, payload)
+
+        with patch.object(self.venue, 'handle', side_effect=temporary_unavailable):
+            self.assertEqual(self.service.tick()['operation'], 'ENTRY')
+        sent, = self.venue.sent
+        self.assertLess(sent['at'], deadline)
+        quantity = sent['action']['orders'][0]['s']
+        self.venue.fill(100, quantity)
+        self.settle(4)
+        self.assertEqual({kind: row['sz'] for kind, row in self.live_exits().items()},
+                         {'Stop Market': quantity, 'Take Profit Limit': quantity})
+        self.assertEqual(len(self.venue.sent), 3)
+
+    def test_hype_signer_link_recovery_at_deadline_does_not_send(self):
+        signal, deadline = self.late_hype_signal('signer-recovers-too-late')
+        reads = []
+
+        def recover_at_deadline(kind):
+            if kind != 'userRole':
+                return
+            reads.append(self.venue.now())
+            if len(reads) == 1:
+                self.venue.now_ms = deadline - 100
+                raise TimeoutError('simulated signer role read timeout')
+            self.venue.now_ms = deadline
+
+        self.venue.before_read = recover_at_deadline
+        self.assertEqual(self.service.tick()['status'], 'CANCELED_BEFORE_TRANSPORT')
+        request, = self.store.load()['requests'].values()
+        self.assertEqual(request['unsent_reason'], 'HADAR_DURABLE_REQUEST_EXPIRED')
+        self.assertEqual(request['proposal']['source_expires_at'], signal['expires_at'])
+        self.assertNotIn('hadar_signature_claim', request)
+        self.settle(2)
+        self.assertEqual(len(reads), 2)
+        self.assertFalse(self.venue.sent)
+
+    def test_signer_role_rate_limit_preserves_backoff_before_any_send(self):
+        self.late_hype_signal('signer-rate-limit')
+        reads = []
+        self.venue.before_read = lambda kind: reads.append(kind)
+        self.venue.rate_limit = 'userRole'
+        self.assertEqual(self.service.tick()['status'], 'CANCELED_BEFORE_TRANSPORT')
+        request, = self.store.load()['requests'].values()
+        self.assertEqual(request['unsent_reason'], 'HADAR_SIGNER_LINK_HTTP_429')
+        self.assertGreater(self.service.worker.venue.observer.retry_at, self.venue.now())
+        self.assertEqual(reads.count('userRole'), 1)
+        self.assertFalse(self.venue.sent)
+
+    def test_persistent_signer_link_transport_error_is_certified_unsent(self):
+        self.late_hype_signal('signer-transport-unavailable')
+        reads = []
+
+        def unavailable(kind):
+            if kind == 'userRole':
+                reads.append(kind)
+                raise TimeoutError('simulated signer network failure')
+
+        self.venue.before_read = unavailable
+        self.assertEqual(self.service.tick()['status'], 'CANCELED_BEFORE_TRANSPORT')
+        request, = self.store.load()['requests'].values()
+        self.assertTrue(request['certified_unsent'])
+        self.assertEqual(request['unsent_reason'], 'HADAR_SIGNER_LINK_TRANSPORT_UNAVAILABLE')
+        self.assertNotIn('hadar_signature_claim', request)
+        self.assertEqual(len(reads), 2)
+        self.assertFalse(self.venue.sent)
+
+    def accept_xrp_incident_order(self):
+        reference = contract.moment_ms('2026-12-16T20:08:00+00:00')
+        signal = selected_formula_alert('xrp_liquidity_inverse', reference_ms=reference,
+            approved_ms=reference + 18_776, cycle='xrp-pending-incident')
+        signal.update(entry='0.734236212389897555250', stop='0.7419667376840129172488756162',
+            take_profit='0.7234256641704311558859167439', original_target='0.72177')
+        signal['policy']['cancel_before_fill_price'] = '0.72177'
+        signal['proof'].update(reference_price='0.73187', source_target='0.74197')
+        signal['occurrence_id'] = contract.occurrence_id(signal)
+        contract.validate(signal)
+        self.venue.mark = '0.73187'
+        self.venue.first_oid = 636732820991
+        self.venue.size_decimals['XRP'] = 0
+        self.venue.short_limits = '10000', '100'
+        self.venue.max_size = '10000'
+        self.venue.now_ms = reference + 20_000
+        self.publish(signal)
+        self.assertEqual(self.http.tick()['delivered'], 1)
+        self.venue.now_ms = reference + 29_000
+        result = self.service.tick()
+        self.assertEqual(result.get('operation'), 'ENTRY', (result, self.store.load().get('entry_blocked')))
+        order, = self.venue.sent[0]['action']['orders']
+        self.assertEqual((order['p'], order['s'], order['t']), ('0.73424', '646', {'limit': {'tif': 'Gtc'}}))
+        self.venue.now_ms = contract.moment_ms(signal['expires_at']) + 1
+        self.service.tick()
+        self.assertEqual(len(self.venue.sent), 1)
+        self.assertEqual(self.venue.book[self.venue.first_oid]['status'], 'open')
+        return signal
+
+    def test_xrp_pending_order_cancels_when_original_price_condition_is_met(self):
+        signal = self.accept_xrp_incident_order()
+        self.venue.mark = signal['policy']['cancel_before_fill_price']
+        self.assertEqual(self.service.tick()['operation'], 'CANCEL')
+        self.assertEqual(self.venue.sent[-1]['action']['cancels'][0]['o'], self.venue.first_oid)
+        self.settle(2)
+        self.assertEqual(self.venue.book[self.venue.first_oid]['status'], 'canceled')
+        self.assertEqual(len(self.venue.sent), 2)
+
+    def test_xrp_pending_order_cancels_at_its_own_deadline(self):
+        signal = self.accept_xrp_incident_order()
+        self.venue.now_ms = contract.pending_entry_deadline(signal) - 1
+        self.assertEqual(self.service.tick()['status'], 'OBSERVED_NO_ACTION')
+        self.venue.now_ms += 1
+        self.assertEqual(self.service.tick()['operation'], 'CANCEL')
+        self.assertEqual(self.venue.sent[-1]['action']['cancels'][0]['o'], self.venue.first_oid)
+        self.assertEqual(self.venue.book[self.venue.first_oid]['status'], 'canceled')
 
     def test_hype_does_not_send_when_original_window_closes_after_budget_admission(self):
         signal, deadline = self.late_hype_signal('expires-during-transport')
@@ -657,6 +833,7 @@ class ProductionPathTests(DeliveryPostgresFixture):
         self.assertEqual(self.service.tick()['status'], 'CANCELED_BEFORE_TRANSPORT')
         state = self.store.load()
         self.assertEqual(state['entry_blocked'][signal['occurrence_id']], 'API_WALLET_ACCOUNT_MISMATCH')
+        self.assertEqual(self.venue.attempts.count('userRole'), 1)
         self.assertFalse(self.venue.sent)
 
     def test_rejected_stop_uses_public_no_order_proof_before_recovery(self):

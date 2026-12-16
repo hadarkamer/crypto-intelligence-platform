@@ -16,7 +16,7 @@ from .experimental_live_runtime import LOCAL_ENTRY_REFUSALS, TestnetExecutionRun
 from .experimental_price_evidence import ArchivedPriceEvidence, MAX_SAMPLE_AGE_MS, MINUTE_MS, PriceEvidenceError
 from .experimental_runtime_owner import ProcessLease
 from .hadar_account_read import _retry_delay
-from .hadar_dispatch import HadarDispatchError, signed_payload
+from .hadar_dispatch import HadarDispatchError, SignerLinkReadError, request_expires_at, signed_payload
 from .hadar_execution_evidence import execution_context
 from .hadar_release_observation import AccountObserver, ReadWait
 from .hadar_release_state import HadarTradingState
@@ -146,9 +146,17 @@ class HadarVenue:
             state = self.store.load()
             if state['requests'].get(request['request_id']) != request:
                 raise HadarDispatchError('HADAR_EXACT_UNCLAIMED_REQUEST_REQUIRED')
-            self._check_live_lane(state, proposal)
-            payload = signed_payload(self.store, self.observer, request, self.owner,
-                entries_enabled=self.entries_enabled(), claim_token=token, expected_revision=state['revision'])
+            for attempt in range(2):
+                self._check_live_lane(state, proposal)
+                try:
+                    payload = signed_payload(self.store, self.observer, request, self.owner,
+                        entries_enabled=self.entries_enabled(), claim_token=token, expected_revision=state['revision'])
+                    break
+                except SignerLinkReadError as exc:
+                    if not (entry and attempt == 0 and exc.transient and self.entries_enabled()
+                            and self.now() < request_expires_at(request)
+                            and _source_active(state['sources'][proposal['card_id']], self.now())):
+                        raise
             body = json.dumps(payload, allow_nan=False, separators=(',', ':')).encode()
             if len(body) > 16384:
                 raise HadarDispatchError('HADAR_REQUEST_TOO_LARGE')

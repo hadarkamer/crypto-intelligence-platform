@@ -5,17 +5,46 @@ from uuid import uuid4
 import approved_alert_contract as contract
 from hyperliquid.utils.signing import sign_l1_action
 
-from . import card_lifecycle as life, filled_quantity_dispatch as wire
+from . import card_lifecycle as life, checks, filled_quantity_dispatch as wire
 from . import experimental_account_simulation as accounts
 from .experimental_execution_runtime import _remaining, _source_active
 from .experimental_execution_state import StateError
 from .experimental_live_dispatch import _signature
 from .hadar_release_observation import linked_wallet
 from .hadar_signal_relay import permitted
+from .request_budget import BudgetError
 
 
 class HadarDispatchError(StateError):
     """A redacted local refusal before any exchange write."""
+
+
+class SignerLinkReadError(HadarDispatchError):
+    """The read failed before any signature claim or exchange write."""
+    def __init__(self, error):
+        self.http_status = getattr(error, 'http_status', None)
+        self.retry_after = getattr(error, 'retry_after', None)
+        self.transient = False
+        if isinstance(error, BudgetError):
+            reason = f'HADAR_SIGNER_LINK_{error}'
+        elif type(self.http_status) is int and 400 <= self.http_status <= 599:
+            reason = f'HADAR_SIGNER_LINK_HTTP_{self.http_status}'
+            self.transient = 500 <= self.http_status
+        elif isinstance(error, checks.Blocked) and str(error) == 'READ_UNAVAILABLE':
+            reason = 'HADAR_SIGNER_LINK_TRANSPORT_UNAVAILABLE'
+            self.transient = True
+        elif isinstance(error, checks.Blocked) and str(error) in ('INVALID_RESPONSE', 'RESPONSE_BOUND_EXCEEDED'):
+            reason = f'HADAR_SIGNER_LINK_{error}'
+        else:
+            reason = 'HADAR_SIGNER_LINK_UNAVAILABLE'
+        super().__init__(reason)
+
+
+def request_expires_at(request):
+    expires = request['nonce'] + 15_000
+    if request['proposal']['operation'] == 'ENTRY':
+        expires = min(expires, contract.moment_ms(request['proposal']['source_expires_at']))
+    return expires
 
 
 def _action(state, request, account, now):
@@ -69,17 +98,17 @@ def signed_payload(store, observer, request, owner, *, entries_enabled,
     if request['proposal']['operation'] == 'ENTRY' and entries_enabled is not True:
         raise HadarDispatchError('HADAR_ENTRIES_DISABLED')
     owner.verify()
+    expires = request_expires_at(request)
+    if not request['attempt_at_ms'] <= observer.now() < expires:
+        raise HadarDispatchError('HADAR_DURABLE_REQUEST_EXPIRED')
     try:
         info = observer.info if request['proposal']['operation'] == 'ENTRY' else observer.protection_info
         status, wallet = linked_wallet(observer.env, observer.account, info,
             wallet_from_key=observer.wallet_from_key)
-    except Exception:
-        raise HadarDispatchError('HADAR_SIGNER_LINK_UNAVAILABLE') from None
+    except Exception as exc:
+        raise SignerLinkReadError(exc) from None
     if wallet is None:
         raise HadarDispatchError(status)
-    expires = request['nonce'] + 15_000
-    if request['proposal']['operation'] == 'ENTRY':
-        expires = min(expires, contract.moment_ms(request['proposal']['source_expires_at']))
     token = claim_token or uuid4().hex
     life.ident(token, r'[0-9a-f]{32}')
 
