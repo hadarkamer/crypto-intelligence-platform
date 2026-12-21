@@ -7,6 +7,7 @@ from . import experimental_external_activity as external
 from . import filled_quantity_dispatch as wire
 from .experimental_execution_evidence import rejected_without_order
 from .experimental_execution_runtime import FINAL, TERMINAL, _lane
+from .hadar_release_observation import observation_failure_reason
 
 
 def _filled_rows(reader, account, requests, end):
@@ -86,7 +87,7 @@ def _rejection(request, now, *, old=None):
     return fact
 
 
-def _reconcile_lane(state, reader, snapshot, requests, inventory, fills, now):
+def _reconcile_lane(state, reader, snapshot, requests, inventory, fills, now, *, status_seen=None):
     observed, rejected, cancels = {}, [], []
     coin, account = snapshot['symbol'], snapshot['account']
     for request in requests:
@@ -111,6 +112,11 @@ def _reconcile_lane(state, reader, snapshot, requests, inventory, fills, now):
                     old_id = str(action['modifies'][0]['oid']) if action['type'] == 'batchModify' else None
                     rejected.append(_rejection(request, now, old=old_id))
                 continue
+            # Keep a positive or non-unknown lookup for an exact committed
+            # request even if subsequent order parsing/reconciliation fails.
+            # It must never be treated as proof of an unsent entry.
+            if status_seen is not None and raw != {'status': 'unknownOid'}:
+                status_seen.add(request['request_id'])
             view = _order_view(request, raw, inventory, fills, trade, now)
         if view['oid'] in observed:
             raise evidence.SyncError('HADAR_ORDER_HAS_MULTIPLE_OWNERS')
@@ -225,11 +231,13 @@ def execution_context(store, observer, state, sample, context):
     fills = _filled_rows(reader, account, active, end)
     inventory = {str(row['oid']): row for row in sample['raw_open_orders']}
     snapshots, rejected, blocked, closures, close_reasons = [], [], {}, {}, {}
+    lane_errors = {}
+    status_seen = set()
     for snapshot in context['snapshots']:
         symbol = snapshot['symbol']
         try:
             lane, facts = _reconcile_lane(state, reader, snapshot, requests[symbol],
-                                          inventory, fills, observer.now())
+                                          inventory, fills, observer.now(), status_seen=status_seen)
             archived = store.archived_orders(account, symbol, (
                 row['oid'] for row in lane['orders'] if row['cloid'] is None))
             for row in lane['orders']:
@@ -254,10 +262,14 @@ def execution_context(store, observer, state, sample, context):
             if getattr(exc, 'http_status', None) == 429:
                 raise
             lane, facts = snapshot, []
-            blocked[_lane(account, symbol)] = 'HADAR_ORDER_OR_FILL_RECONCILIATION_REQUIRED'
+            key = _lane(account, symbol)
+            blocked[key] = 'HADAR_ORDER_OR_FILL_RECONCILIATION_REQUIRED'
+            lane_errors[key] = observation_failure_reason(exc)
         snapshots.append({**lane, 'at_ms': observer.now()})
         rejected.extend(facts)
-    context.update(snapshots=snapshots, unverified_lanes=blocked, rejected_requests=rejected,
+    context.update(snapshots=snapshots, unverified_lanes=blocked, lane_observation_errors=lane_errors,
+        order_status_seen_requests=sorted(status_seen),
+        rejected_requests=rejected,
         manual_closure_observation=_manual_observation(state, sample, account, closures),
         manual_closure_wait_reasons=close_reasons)
     return context

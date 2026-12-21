@@ -985,29 +985,23 @@ class IsolatedExecutionRuntime:
         # Final local source check after commit; canceled or stale entries are
         # definitely unsent, with their tombstone retained across restart.
         scoped_entry = scoped and request['proposal']['operation'] == 'ENTRY'
-        final_context = None
         if scoped_entry:
-            try:
-                final_context = self._collect(self.store.load())
-            except accounts.ObservationUnavailable:
-                pass
-        def final_check(state):
-            current=state['requests'][request['request_id']]
-            if current!=request:raise RuntimeError('EXACT_DURABLE_ATTEMPT_REQUIRED')
-            if 'operational_retirement' in current:raise RuntimeError('OPERATIONALLY_RETIRED_REQUEST_NO_SEND')
-            if scoped_entry:
-                reason = self._scoped_entry_block(state, current, final_context)
-                if reason:
-                    self._abort_scoped_entry(state, current, reason)
+            stopped = self._final_entry_gate(request)
+            if stopped:
+                return dict(status=stopped, **readiness())
+        else:
+            def final_check(state):
+                current=state['requests'][request['request_id']]
+                if current!=request:raise RuntimeError('EXACT_DURABLE_ATTEMPT_REQUIRED')
+                if 'operational_retirement' in current:raise RuntimeError('OPERATIONALLY_RETIRED_REQUEST_NO_SEND')
+                if (request['proposal']['operation'] == 'ENTRY'
+                        and not _source_active(state['sources'][request['proposal']['card_id']], self.venue.now())):
+                    current['phase']='ABORTED_UNSENT'
+                    state['trades'][request['proposal']['card_id']]['phase']='CANCELED_WITHOUT_FILL'
                     return False
-            elif (request['proposal']['operation'] == 'ENTRY'
-                    and not _source_active(state['sources'][request['proposal']['card_id']], self.venue.now())):
-                current['phase']='ABORTED_UNSENT'
-                state['trades'][request['proposal']['card_id']]['phase']='CANCELED_WITHOUT_FILL'
-                return False
-            return True
-        if not self.store.mutate(final_check):
-            return dict(status='CANCELED_BEFORE_TRANSPORT',**readiness())
+                return True
+            if not self.store.mutate(final_check):
+                return dict(status='CANCELED_BEFORE_TRANSPORT', **readiness())
         deadline = contract.moment_ms(request['proposal']['source_expires_at']) if scoped_entry else None
         admission = self._transport_admission(request, decision_at_ms=now, deadline_ms=deadline)
         try:
@@ -1036,6 +1030,26 @@ class IsolatedExecutionRuntime:
         self.store.mutate(receipt)
         return dict(status='SOFTWARE_ATTEMPT_RECORDED_AWAITING_OBSERVATION',operation=request['proposal']['operation'],**readiness())
 
+    def _final_entry_gate(self, request):
+        """Existing single final observation for all other scoped adapters."""
+        context = None
+        try:
+            context = self._collect(self.store.load())
+        except accounts.ObservationUnavailable:
+            pass
+        def final_check(state):
+            current = state['requests'][request['request_id']]
+            if current != request:
+                raise RuntimeError('EXACT_DURABLE_ATTEMPT_REQUIRED')
+            if 'operational_retirement' in current:
+                raise RuntimeError('OPERATIONALLY_RETIRED_REQUEST_NO_SEND')
+            reason = self._scoped_entry_block(state, current, context)
+            if reason:
+                self._abort_scoped_entry(state, current, reason)
+                return 'CANCELED_BEFORE_TRANSPORT'
+            return None
+        return self.store.mutate(final_check)
+
     def _certified_current(self, current, request, certificate):
         return current == request
 
@@ -1056,7 +1070,7 @@ class IsolatedExecutionRuntime:
         state['events'].append(dict(kind='ABORTED_UNSENT', occurrence_id=cid,
             at_ms=self.venue.now(), request_id=request['request_id'], reason=reason))
 
-    def _scoped_entry_block(self, state, request, context):
+    def _scoped_entry_block(self, state, request, context, *, detailed=False, read_failure=None):
         """Check the original permission and fresh venue facts before any I/O."""
         from . import experimental_execution_dispatch as boundary
         proposal = request['proposal']
@@ -1068,17 +1082,23 @@ class IsolatedExecutionRuntime:
             return 'FORMULA_NOT_ALLOWED_FOR_ACCOUNT'
         if not _source_active(current, now):
             return 'SOURCE_NOT_ACTIVE_AT_TRANSPORT'
-        if context is None or context.get('basis_revision') != state['revision']:
-            return 'WAITING_FOR_FRESH_ACCOUNT_OBSERVATION'
+        generic = 'WAITING_FOR_FRESH_ACCOUNT_OBSERVATION'
+        if context is None:
+            return (read_failure or 'HADAR_ACCOUNT_OBSERVATION_MISSING') if detailed else generic
+        if context.get('basis_revision') != state['revision']:
+            return 'HADAR_INTERNAL_REVISION_CHANGED' if detailed else generic
         try:
             snapshots = accounts.inventory(state, context, now)
-        except accounts.ObservationUnavailable:
-            return 'WAITING_FOR_FRESH_ACCOUNT_OBSERVATION'
+        except accounts.ObservationUnavailable as exc:
+            return exc.reason if detailed else generic
         if (request.get('domain') != state['domain'] or
                 state['routes'].get(proposal['role']) != proposal['account']):
             return 'SIMULATION_ENTRY_ACCOUNT_MISMATCH'
         blocked = context.get('unverified_lanes', {}).get(_lane(proposal['account'], proposal['symbol']))
         if blocked:
+            if detailed:
+                return context.get('lane_observation_errors', {}).get(
+                    _lane(proposal['account'], proposal['symbol']), blocked)
             return blocked
         snapshot = next(item for item in snapshots if item['symbol'] == source['symbol'])
         view, reason = accounts.market_view(state, snapshot)
@@ -1088,12 +1108,23 @@ class IsolatedExecutionRuntime:
                 order['status'] == 'OPEN' for order in view['orders']):
             return 'MARKET_NOT_EMPTY_AT_TRANSPORT'
         evidence = context['entry_accounts'].get(cid, {})
-        if (evidence.get('account') != proposal['account']
-                or type(evidence.get('at_ms')) is not int
-                or not 0 <= now - evidence['at_ms'] <= accounts.FRESH_MS
-                or type(evidence.get('action_headroom')) is not int
-                or evidence['action_headroom'] < roles.ENTRY_ACTION_HEADROOM):
-            return 'WAITING_FOR_FRESH_ACCOUNT_OBSERVATION'
+        if not evidence or type(evidence.get('at_ms')) is not int:
+            return 'HADAR_ENTRY_EVIDENCE_MISSING' if detailed else generic
+        if evidence.get('account') != proposal['account']:
+            return 'HADAR_ENTRY_EVIDENCE_ACCOUNT_MISMATCH' if detailed else generic
+        if not 0 <= now - evidence['at_ms'] <= accounts.FRESH_MS:
+            return 'HADAR_ACCOUNT_OBSERVATION_STALE' if detailed else generic
+        if type(evidence.get('action_headroom')) is not int:
+            return 'ENTRY_ACTION_CAPACITY_NOT_VERIFIED' if detailed else generic
+        if evidence['action_headroom'] < roles.ENTRY_ACTION_HEADROOM:
+            return 'ENTRY_ACTION_HEADROOM_INSUFFICIENT' if detailed else generic
+        if detailed:
+            marks = context.get('marks')
+            sample = marks.get(_lane(proposal['account'], proposal['symbol'])) if isinstance(marks, dict) else None
+            if not isinstance(sample, dict) or type(sample.get('at_ms')) is not int:
+                return 'HADAR_ENTRY_EVIDENCE_MISSING'
+            if not 0 <= now - sample['at_ms'] <= accounts.FRESH_MS:
+                return 'HADAR_ACCOUNT_OBSERVATION_STALE'
         try:
             risk = self._scoped_risk(state, source)
             if risk != state['trades'][cid].get('simulation_risk'):

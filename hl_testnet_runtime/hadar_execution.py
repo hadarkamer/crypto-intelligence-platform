@@ -5,7 +5,7 @@ from threading import Lock
 from uuid import uuid4
 
 from . import card_lifecycle as life, checks, filled_quantity_dispatch as wire
-from .card_sync_evidence import PublicReader
+from .card_sync_evidence import PublicReader, SyncError
 from . import experimental_account_simulation as accounts
 from . import experimental_external_activity as external
 from . import hadar_compounding as compounding
@@ -18,9 +18,9 @@ from .experimental_runtime_owner import ProcessLease
 from .hadar_account_read import _retry_delay
 from .hadar_dispatch import HadarDispatchError, SignerLinkReadError, request_expires_at, signed_payload
 from .hadar_execution_evidence import execution_context
-from .hadar_release_observation import AccountObserver, ReadWait
+from .hadar_release_observation import AccountObserver, ReadWait, observation_failure_reason
 from .hadar_release_state import HadarTradingState
-from .request_budget import Budget
+from .request_budget import Budget, BudgetError, request_weight
 
 ENTRY_ENV = 'HADAR_ENTRIES_ENABLED'
 LOG = logging.getLogger(__name__)
@@ -80,13 +80,14 @@ class HadarVenue:
             context = execution_context(self.store, self.observer, state, sample, context)
         except ReadWait as exc:
             self.wait_status = str(exc)
-            raise accounts.ObservationUnavailable(str(exc)) from None
+            raise accounts.ObservationUnavailable(str(exc), reason=exc.reason) from None
         except Exception as exc:
             if getattr(exc, 'http_status', None) == 429:
                 self.observer.retry_at = self.now() + 1000 * _retry_delay(getattr(exc, 'retry_after', None))
                 self.wait_status = 'WAITING_FOR_HYPERLIQUID_RATE_LIMIT'
                 raise accounts.ObservationUnavailable('WAITING_FOR_HYPERLIQUID_RATE_LIMIT') from None
-            raise accounts.ObservationUnavailable('HADAR_ACCOUNT_OBSERVATION_UNAVAILABLE') from None
+            raise accounts.ObservationUnavailable('HADAR_ACCOUNT_OBSERVATION_UNAVAILABLE',
+                                                  reason=observation_failure_reason(exc)) from None
         context['bars'] = {}
         context['source_archive_errors'] = {}
         for cid, trade in state['trades'].items():
@@ -178,7 +179,12 @@ class HadarVenue:
         except (ValueError, TypeError, KeyError) as exc:
             if getattr(exc, 'http_status', None) == 429:
                 self.observer.retry_at = self.now() + 1000 * _retry_delay(getattr(exc, 'retry_after', None))
-            reason = str(exc) if isinstance(exc, HadarDispatchError) else 'HADAR_PRETRANSPORT_UNAVAILABLE'
+            if isinstance(exc, HadarDispatchError):
+                reason = str(exc)
+            elif entry and isinstance(exc, (checks.Blocked, SyncError, BudgetError)):
+                reason = observation_failure_reason(exc)
+            else:
+                reason = 'HADAR_PRETRANSPORT_UNAVAILABLE'
             certificate = HadarUnsent(request, token, reason)
             saved = self.store.load()['requests'].get(request['request_id'], {})
             if not certificate.owns_current(saved, request):
@@ -218,6 +224,160 @@ class HadarExecutionRuntime(IsolatedExecutionRuntime):
                 result['status'] = 'HADAR_ATTEMPT_RECORDED_AWAITING_OBSERVATION'
             return {**{key: result[key] for key in ('status', 'operation') if key in result},
                     'mode': 'hadar_mainnet', 'real_exchange_requests_sent': self.venue.sent}
+
+    @staticmethod
+    def _exact_unclaimed_entry(state, request):
+        current = state['requests'].get(request['request_id'])
+        cid = request['proposal']['card_id']
+        trade = state['trades'].get(cid, {})
+        return (current == request and request.get('phase') == 'OUTCOME_UNKNOWN'
+                and cid in state['sources'] and trade.get('entry_request') == request['request_id']
+                and trade.get('phase') == 'OUTCOME_UNKNOWN'
+                and not trade.get('orders') and not trade.get('entry_fills') and not trade.get('exit_fills')
+                and request['proposal']['operation'] == 'ENTRY'
+                and request.get('reply') is None and request.get('observed_oid') is None
+                and 'hadar_signature_claim' not in request
+                and 'hadar_signature_claim_at_ms' not in request
+                and not request.get('certified_unsent')
+                and 'operational_retirement' not in request)
+
+    @staticmethod
+    def _retryable_final_observation(reason):
+        # No repeat on risk refusals, unknown results, quota/backoff, malformed
+        # exchange answers or unexpected internal exceptions.
+        return (reason in ('HADAR_HYPERLIQUID_READ_FAILED', 'HADAR_INTERNAL_REVISION_CHANGED',
+                           'HADAR_ACCOUNT_OBSERVATION_STALE', 'HADAR_ACCOUNT_OBSERVATION_MISSING',
+                           'HADAR_ACCOUNT_INVENTORY_INCOMPLETE', 'HADAR_ENTRY_EVIDENCE_MISSING',
+                           'HADAR_COLLATERAL_MODE_CHANGED')
+                or (reason.startswith('HADAR_HYPERLIQUID_HTTP_5')
+                    and len(reason) == len('HADAR_HYPERLIQUID_HTTP_500')
+                    and reason[-2:].isdigit()))
+
+    def _recheck_precondition(self, state, request):
+        cid = request['proposal']['card_id']
+        now = self.venue.now()
+        if (not self.venue.entries_enabled()
+                or not _source_active(state['sources'][cid], now)):
+            return 'SOURCE_NOT_ACTIVE_AT_TRANSPORT'
+        if now >= request_expires_at(request):
+            return 'HADAR_DURABLE_REQUEST_EXPIRED'
+        if any(r['request_id'] != request['request_id'] and external.request_pending(state, r)
+               for r in state['requests'].values()):
+            return 'HADAR_OTHER_REQUEST_OUTCOME_UNKNOWN'
+        if self.venue.observer.retry_at > now:
+            return 'WAITING_FOR_HYPERLIQUID_RATE_LIMIT'
+        return None
+
+    def _recheck_budget(self):
+        # Existing background budget admits the necessary account/market plan.
+        # The spot read is included conservatively; public reconciliation still
+        # acquires each ordinary protection permit. Capacity is only a hint;
+        # all actual requests and final transport retain their own permits.
+        types = ('userAbstraction', 'clearinghouseState', 'spotClearinghouseState',
+                 'metaAndAssetCtxs', 'userRateLimit', 'activeAssetData', 'userAbstraction')
+        weight = sum(request_weight('/info', {'type': kind}) for kind in types)
+        try:
+            if self.venue.budget.capacity(requested_weight=weight, priority='background')['eligible'] is not True:
+                return 'TESTNET_REQUEST_BUDGET_EXHAUSTED'
+        except BudgetError as exc:
+            return str(exc)
+        return None
+
+    @staticmethod
+    def _prepared_order_observed(request, context):
+        # Even a terminal order with zero fills is possible previous submission.
+        # Never convert any such evidence into a certified-unsent tombstone.
+        if not isinstance(context, dict):
+            return False
+        if request['request_id'] in context.get('order_status_seen_requests', ()):
+            return True
+        if not isinstance(context.get('snapshots'), list):
+            return False
+        cloid = wire.requested_order(request['proposal']['action'])['c']
+        return any(order.get('cloid') == cloid
+                   for snapshot in context['snapshots'] if isinstance(snapshot, dict)
+                   and isinstance(snapshot.get('orders'), list)
+                   for order in snapshot['orders'] if isinstance(order, dict))
+
+    def _final_entry_gate(self, request):
+        """One extra information-only observation before the one send boundary.
+
+        Re-use the same durable, unclaimed attempt. A failed or uncertain
+        commit cannot advance to transport; no signature is made in this loop.
+        No retry is reachable after send() has been invoked.
+        """
+        rid, cid = request['request_id'], request['proposal']['card_id']
+        for attempt in range(2):
+            state = self.store.load()
+            context, failure, read_started, read_finished = None, None, None, None
+            if self._exact_unclaimed_entry(state, request):
+                failure = self._recheck_precondition(state, request)
+                if attempt and not failure:
+                    self.venue.owner.verify()
+                    failure = self._recheck_budget()
+                    # Capacity checking does not freeze the source or journal.
+                    state = self.store.load()
+                    if not failure and self._exact_unclaimed_entry(state, request):
+                        failure = self._recheck_precondition(state, request)
+                if not failure and self._exact_unclaimed_entry(state, request):
+                    read_started = self.venue.now()
+                    try:
+                        context = self._collect(state)
+                    except accounts.ObservationUnavailable as exc:
+                        failure = exc.reason
+                    except (ValueError, KeyError, TypeError):
+                        failure = 'HADAR_FINAL_LOCAL_EVIDENCE_INVALID'
+                    finally:
+                        read_finished = self.venue.now()
+
+            def check(current_state):
+                def diagnostics(event):
+                    event.update(basis_revision=state['revision'],
+                                 current_revision=current_state['revision'],
+                                 read_started_at_ms=read_started, read_finished_at_ms=read_finished)
+                    if failure is not None:
+                        event['observation_failure'] = failure
+
+                def record(kind, reason=None):
+                    event = dict(kind=kind, occurrence_id=cid, request_id=rid,
+                                 at_ms=self.venue.now())
+                    if reason is not None:
+                        event['reason'] = reason
+                    diagnostics(event)
+                    current_state['events'].append(event)
+
+                if not self._exact_unclaimed_entry(current_state, request):
+                    record('FINAL_ENTRY_CHECK_WITHHELD', 'HADAR_PREVIOUS_SUBMISSION_UNCERTAIN')
+                    return 'OUTCOME_UNKNOWN_RECONCILIATION_REQUIRED'
+                if self._prepared_order_observed(request, context):
+                    record('FINAL_ENTRY_CHECK_WITHHELD', 'HADAR_PREPARED_ORDER_ALREADY_OBSERVED')
+                    return 'OUTCOME_UNKNOWN_RECONCILIATION_REQUIRED'
+                current = current_state['requests'][rid]
+                try:
+                    reason = self._recheck_precondition(current_state, request)
+                    if reason is None:
+                        reason = self._scoped_entry_block(current_state, current, context,
+                            detailed=True, read_failure=failure)
+                except (ValueError, KeyError, TypeError):
+                    reason = 'HADAR_FINAL_LOCAL_EVIDENCE_INVALID'
+                if reason is None:
+                    if attempt:
+                        record('FINAL_ENTRY_RECHECK_PASSED')
+                    return None
+                if not attempt and self._retryable_final_observation(reason):
+                    # The original committed request is still exactly unclaimed
+                    # and this code has not called transport. Commit the reason
+                    # before making the bounded second observation.
+                    record('FINAL_ENTRY_RECHECK_REQUIRED', reason)
+                    return 'RECHECK'
+                self._abort_scoped_entry(current_state, current, reason)
+                diagnostics(current_state['events'][-1])
+                return 'CANCELED_BEFORE_TRANSPORT'
+
+            result = self.store.mutate(check)
+            if result != 'RECHECK':
+                return result
+        raise HadarDispatchError('HADAR_FINAL_RECHECK_BOUND_EXCEEDED')
 
     def settle_portfolios(self, state):
         if not state.get(compounding.LEDGER, {}).get('ready'):

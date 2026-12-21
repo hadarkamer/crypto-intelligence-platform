@@ -5,7 +5,9 @@ from threading import Lock
 from . import card_lifecycle as life, checks
 from .account_balance_review import _perp
 from .experimental_execution_runtime import _lane
-from .experimental_market_context import MarketSnapshot
+from .experimental_market_context import MarketSnapshot, MarketContextError
+from .card_sync_evidence import SyncError
+from .request_budget import BudgetError
 from .hadar_account_read import _retry_delay
 from .two_account_execution import entry_action_headroom
 
@@ -15,6 +17,34 @@ SYMBOLS = ('HYPE', 'SOL', 'XRP', 'ETH')
 
 class ReadWait(ValueError):
     """Fixed code. No address, credential, network body or equity in logs."""
+    def __init__(self, code, *, reason=None):
+        super().__init__(code)
+        self.reason = reason or code
+
+
+def observation_failure_reason(exc):
+    """Redacted causes from the existing readers, never remote response text."""
+    if isinstance(exc, ReadWait):
+        return exc.reason
+    if isinstance(exc, BudgetError):
+        return str(exc)  # BudgetError is a fixed local code.
+    status = getattr(exc, 'http_status', None)
+    if status == 429:
+        return 'WAITING_FOR_HYPERLIQUID_RATE_LIMIT'
+    if type(status) is int and 400 <= status <= 599:
+        return f'HADAR_HYPERLIQUID_HTTP_{status}'
+    if isinstance(exc, (checks.Blocked, SyncError)):
+        if str(exc) in ('READ_UNAVAILABLE', 'PUBLIC_READ_UNAVAILABLE'):
+            return 'HADAR_HYPERLIQUID_READ_FAILED'
+        return str(exc)  # Fixed local validation/reader refusal codes.
+    if isinstance(exc, MarketContextError):
+        if str(exc) == 'FRESH_TESTNET_MARK_CONTEXT_REQUIRED':
+            return 'HADAR_ACCOUNT_OBSERVATION_STALE'
+        return str(exc)
+    if isinstance(exc, (KeyError, TypeError, ValueError)):
+        return 'HADAR_ACCOUNT_OBSERVATION_DATA_INVALID'
+    return 'HADAR_ACCOUNT_OBSERVATION_UNAVAILABLE'
+
 
 
 def verify_signer(env, account, info, *, wallet_from_key=None):
@@ -67,7 +97,8 @@ class AccountObserver:
                     raise ReadWait('WAITING_FOR_HYPERLIQUID_RATE_LIMIT') from None
                 if isinstance(exc, ReadWait):
                     raise
-                raise ReadWait('HADAR_ACCOUNT_OBSERVATION_UNAVAILABLE') from None
+                raise ReadWait('HADAR_ACCOUNT_OBSERVATION_UNAVAILABLE',
+                               reason=observation_failure_reason(exc)) from None
 
     @staticmethod
     def asset_observation(market, raw, account, symbol, now):
@@ -131,8 +162,12 @@ class AccountObserver:
             mark = market.mark(account=account, symbol=symbol, now_ms=now)
             result['assets'][symbol] = dict(available_usd=life.text(min(unheld, free)),
                 max_trade_size=life.text(max_size), leverage=leverage.get('value'), mark=mark)
-        if (for_entry and info.read('userAbstraction', user=account) != mode) or not 0 <= self.now() - at <= 15_000:
-            raise ReadWait('WAITING_FOR_FRESH_ACCOUNT_OBSERVATION')
+        if for_entry and info.read('userAbstraction', user=account) != mode:
+            raise ReadWait('WAITING_FOR_FRESH_ACCOUNT_OBSERVATION',
+                           reason='HADAR_COLLATERAL_MODE_CHANGED')
+        if not 0 <= self.now() - at <= 15_000:
+            raise ReadWait('WAITING_FOR_FRESH_ACCOUNT_OBSERVATION',
+                           reason='HADAR_ACCOUNT_OBSERVATION_STALE')
         return result
 
     def check_signer(self, *, refresh=False):

@@ -24,6 +24,9 @@ MIN_NOTIONAL_USD = Decimal(10)
 
 class ObservationUnavailable(StateError):
     """The current observation cannot grant entry or protection authority."""
+    def __init__(self, code, *, reason=None):
+        super().__init__(code)
+        self.reason = reason or code
 
 
 def account_policy(recipient, roster):
@@ -73,11 +76,15 @@ def _fresh(value, now):
 def inventory(state, context, now):
     accounts = sorted(set(state['routes'].values()))
     snapshots = context.get('snapshots')
+    def unavailable(reason):
+        return ObservationUnavailable('WAITING_FOR_FRESH_ACCOUNT_OBSERVATION', reason=reason)
     if (context.get('inventory_complete') is not True
             or context.get('inventory_accounts') != accounts
-            or not _fresh(context.get('inventory_at_ms'), now)
             or not isinstance(snapshots, list)):
-        raise ObservationUnavailable('WAITING_FOR_FRESH_ACCOUNT_OBSERVATION')
+        raise unavailable('HADAR_ACCOUNT_INVENTORY_INCOMPLETE')
+    if not _fresh(context.get('inventory_at_ms'), now):
+        raise unavailable('HADAR_ACCOUNT_OBSERVATION_STALE' if type(context.get('inventory_at_ms')) is int
+                          else 'HADAR_ACCOUNT_INVENTORY_INCOMPLETE')
     symbols = set()
     for snapshot in snapshots:
         if (not isinstance(snapshot, dict) or snapshot.get('account') != accounts[0]
@@ -85,15 +92,17 @@ def inventory(state, context, now):
                 or not isinstance(snapshot.get('symbol'), str) or snapshot['symbol'] in symbols
                 or any(snapshot.get(key) is not True for key in
                        ('history_complete', 'orders_complete', 'position_complete'))
-                or not _fresh(snapshot.get('at_ms'), now)
                 or not isinstance(snapshot.get('orders'), list)):
-            raise ObservationUnavailable('WAITING_FOR_FRESH_ACCOUNT_OBSERVATION')
+            raise unavailable('HADAR_ACCOUNT_INVENTORY_INCOMPLETE')
+        if not _fresh(snapshot.get('at_ms'), now):
+            raise unavailable('HADAR_ACCOUNT_OBSERVATION_STALE' if type(snapshot.get('at_ms')) is int
+                              else 'HADAR_ACCOUNT_INVENTORY_INCOMPLETE')
         symbols.add(snapshot['symbol'])
     required = {item['source']['symbol'] for item in state['sources'].values()}
     required.update(trade['symbol'] for trade in state['trades'].values()
                     if trade['phase'] not in ('CLOSED', 'CANCELED_WITHOUT_FILL', 'MANUALLY_CLOSED'))
     if not required <= symbols:
-        raise ObservationUnavailable('WAITING_FOR_FRESH_ACCOUNT_OBSERVATION')
+        raise unavailable('HADAR_ACCOUNT_INVENTORY_INCOMPLETE')
     return snapshots
 
 
