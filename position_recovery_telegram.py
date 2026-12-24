@@ -76,6 +76,15 @@ def authenticated_webhook(headers):
 def view(notice):
     result = notice['result']; facts = result['facts']
     account = 'לונג' if notice['role']=='long_account' else 'שורט'
+    if result['phase'] == 'ENTRY_TECHNICAL_EXPIRY':
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        deadline = datetime.fromisoformat(result['deadline']).astimezone(ZoneInfo('Asia/Jerusalem'))
+        text = [f"{notice['symbol']} · חשבון {account} · אות מסחר פג",
+            'חלון הכניסה של האות המאושר הסתיים. ההחלטה האחרונה תיעדה צורך באימות נתונים מחדש.',
+            f"הוראת הכניסה לא נשלחה. מועד הפקיעה: {deadline:%d/%m %H:%M:%S} שעון ישראל.",
+            f"סיבה ביומן: {result['reason']}"]
+        return '\n'.join(text), None
     title="אות חדש" if result["phase"]=="ENTRY_REFUSED" else "סבב "+str(result["round"])
     lines = [f"{notice['symbol']} · חשבון {account} · {title}"]
     if result['phase']=='ENTRY_REFUSED':
