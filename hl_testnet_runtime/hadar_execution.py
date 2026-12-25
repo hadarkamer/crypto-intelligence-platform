@@ -24,6 +24,14 @@ from .request_budget import Budget
 
 ENTRY_ENV = 'HADAR_ENTRIES_ENABLED'
 LOG = logging.getLogger(__name__)
+HADAR_PAUSED_XRP_RULES = frozenset(('XRP_LIQUIDITY_RAW_INVERSE', 'R2732_XRP_SHORT_NY_WEEKDAYS_LOCK'))
+HADAR_XRP_PAUSE_REASON = 'HADAR_XRP_NEW_ENTRIES_PAUSED'
+
+
+def _hadar_entry_pause(state, source):
+    return (state.get('account_policy', {}).get('recipient') == accounts.HADAR
+            and source.get('symbol') == 'XRP' and source.get('rule_id') in HADAR_PAUSED_XRP_RULES)
+
 
 
 class HadarUnsent(wire.DefinitelyUnsent):
@@ -72,6 +80,7 @@ class HadarVenue:
             and 0 <= now - r['attempt_at_ms'] <= accounts.FRESH_MS}
         if not pending:
             eligible_cids = candidates - state['trades'].keys()
+        eligible_cids = {cid for cid in eligible_cids if not _hadar_entry_pause(state, state['sources'][cid]['source'])}
         entry_symbols = {state['sources'][cid]['source']['symbol'] for cid in eligible_cids}
         try:
             sample = self.observer.observe(symbols, for_entry=self.entries_enabled() and bool(entry_symbols),
@@ -146,6 +155,8 @@ class HadarVenue:
             state = self.store.load()
             if state['requests'].get(request['request_id']) != request:
                 raise HadarDispatchError('HADAR_EXACT_UNCLAIMED_REQUEST_REQUIRED')
+            if entry and _hadar_entry_pause(state, state['sources'][proposal['card_id']]['source']):
+                raise HadarDispatchError(HADAR_XRP_PAUSE_REASON)
             for attempt in range(2):
                 self._check_live_lane(state, proposal)
                 try:
@@ -168,6 +179,8 @@ class HadarVenue:
             if (current['revision'] != state['revision'] + 1
                     or current['requests'][request['request_id']].get('hadar_signature_claim') != token):
                 raise HadarDispatchError('CONCURRENT_OBSERVATION_RELOAD_REQUIRED')
+            if entry and _hadar_entry_pause(current, current['sources'][proposal['card_id']]['source']):
+                raise HadarDispatchError(HADAR_XRP_PAUSE_REASON)
             if entry and (not self.entries_enabled() or not _source_active(
                     current['sources'][proposal['card_id']], self.now())):
                 raise HadarDispatchError('HADAR_ENTRY_AUTHORITY_NOT_CURRENT')
@@ -277,7 +290,17 @@ class HadarExecutionRuntime(IsolatedExecutionRuntime):
                         blocked_entries[cid] = reason
         return proposal
 
+    def _scoped_entry_block(self, state, request, context):
+        if (request['proposal']['operation'] == 'ENTRY' and
+                _hadar_entry_pause(state, state['sources'][request['proposal']['card_id']]['source'])):
+            return HADAR_XRP_PAUSE_REASON
+        return super()._scoped_entry_block(state, request, context)
+
     def _admit(self, state, cid, context, now, *, risk_snapshot=None):
+        if (cid not in state['trades'] and _source_active(state['sources'][cid], now)
+                and _hadar_entry_pause(state, state['sources'][cid]['source'])):
+            state.setdefault('entry_blocked', {})[cid] = HADAR_XRP_PAUSE_REASON
+            return None
         # An observation funded for protection can resolve the last unknown
         # request mid-cycle. Save that proof and admit only on a new risk read.
         if (cid not in state['trades'] and _source_active(state['sources'][cid], now)
