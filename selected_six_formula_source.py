@@ -1,6 +1,7 @@
 """Explicit adapters from the existing Watch captures and delivered alerts.
 
-No scoring is reconstructed. No order, signature or Telegram API lives here.
+HYPE alone may recover missing 24h scores from its bound immutable archive.
+No order, signature or Telegram API lives here.
 The existing forwarder's caller may run one bounded symbol step AFTER draining
 its durable queue. Market inputs are shared by all candidates for that symbol.
 """
@@ -113,7 +114,16 @@ def map_hype_watch_row(row, now_ms):
                 or provenance['selected_base_direction'] !=
                     ('LONG' if selected == 'SHORT' else 'SHORT' if selected == 'LONG' else None)):
             raise ValueError('captured_timeframe_selection_mismatch')
-        if selection == 'UNKNOWN':
+        recovered = False
+        if selection == 'UNKNOWN' and raw is None and row.get('partial_hype_archive'):
+            # The original capture still has to match its own frozen provenance.
+            # Only an omitted HYPE 24h row, not an invalid captured row, can use
+            # official, same-set archive evidence. The wave and clocks remain.
+            import hype_watch_partial_archive as partial
+            raw, slots, selected = partial.recover(row['partial_hype_archive'], intake, observation, capture)
+            recovered = True
+            result['recovered_source'] = partial.VERSION
+        elif selection == 'UNKNOWN':
             raise ValueError('unknown_selected_timeframe:' + ','.join(reasons))
         if selected != 'SHORT':
             result.update(arm='NOT_APPLICABLE', reason='source_side_not_selected')
@@ -125,8 +135,8 @@ def map_hype_watch_row(row, now_ms):
         expected = 'MATCH' if 40 <= share < 50 else 'NO_MATCH'
         evaluations = [x for x in fp['evaluations'] if x['candidate_key'] == HYPE_CANDIDATE_KEY
                        and x['timeframe'] == '24h' and x['base_direction'] == 'LONG']
-        if (len(evaluations) != 1 or evaluations[0]['match_status'] != expected
-                or evaluations[0]['selection_status'] != 'SELECTED'
+        if (len(evaluations) != 1 or evaluations[0]['match_status'] != ('UNKNOWN' if recovered else expected)
+                or evaluations[0]['selection_status'] != ('UNKNOWN' if recovered else 'SELECTED')
                 or evaluations[0]['analysis_direction'] != 'SHORT'):
             raise ValueError('captured_hype_predicate_mismatch')
         result.update(arm=expected, reason=expected.lower())
@@ -149,6 +159,8 @@ def map_hype_watch_row(row, now_ms):
             bundle_sha256=intake['bundle_sha256'], parent_payload_sha256=intake['parent_payload_sha256'],
             usable_ms=usable, sample_ready_ms=available,
             parent_policy_version=HYPE_PARENT_POLICY, raw_selected_side='SHORT')
+        if recovered:
+            snapshot['capture_identity']['recovered_source'] = partial.VERSION
         snapshot['capture_guard_evidence'] = deepcopy(row)
         result['candidate'] = dict(formula_id=rules.HYPE_WATCH_INVERSE, snapshot=snapshot,
             metadata=dict(cycle_id=str(snapshot_id), timeframe='24h', episode_key=wave))
@@ -577,7 +589,19 @@ def read_hype_watch(conn, state, now_ms):
                     FROM jsonb_array_elements(o.sources->'maxpain_operational_rows') r
                     WHERE r->>'timeframe'='24h')),
             'maxpain_slots',(SELECT COALESCE(jsonb_agg(s),'[]'::jsonb)
-                FROM jsonb_array_elements(o.maxpain_slots) s WHERE s->>'timeframe'='24h')) AS observation
+                FROM jsonb_array_elements(o.maxpain_slots) s WHERE s->>'timeframe'='24h')) AS observation,
+        CASE WHEN sm.complete_7of7=false AND NOT EXISTS (
+            SELECT 1 FROM jsonb_array_elements(o.sources->'maxpain_operational_rows') r
+            WHERE r->>'timeframe'='24h')
+        THEN jsonb_build_object('set',jsonb_build_object(
+            'snapshot_set_id',a.snapshot_set_id,'payload_sha256',a.payload_sha256,
+            'source',a.source,'method_version',a.method_version,'cutover_marker',a.cutover_marker,
+            'collection_status',a.collection_status,'research_eligible',a.research_eligible,
+            'validation_status',a.validation_status,'freshness_status',a.freshness_status,
+            'available_at_utc',a.available_at_utc,'created_at_utc',a.created_at_utc),
+            'manifest',to_jsonb(sm),'rows',(SELECT COALESCE(jsonb_agg(to_jsonb(r)),'[]'::jsonb)
+                FROM research_max_pain_snapshot_rows r WHERE r.snapshot_set_id=i.snapshot_set_id
+                AND r.symbol='HYPE')) END AS partial_hype_archive
         FROM current_waves w
         CROSS JOIN LATERAL (
             SELECT m.* FROM research_watch_scan_measurements m
@@ -591,6 +615,8 @@ def read_hype_watch(conn, state, now_ms):
             AND f.symbol=m.symbol AND f.evaluation_version=%s
         LEFT JOIN research_watch_scan_observations o ON
             o.consumer_version=i.consumer_version AND o.snapshot_set_id=i.snapshot_set_id AND o.symbol=m.symbol
+        LEFT JOIN research_max_pain_snapshot_sets a ON a.snapshot_set_id=i.snapshot_set_id
+        LEFT JOIN research_max_pain_snapshot_symbols sm ON sm.snapshot_set_id=i.snapshot_set_id AND sm.symbol='HYPE'
         WHERE i.usable_from_utc <= %s
         ORDER BY i.usable_from_utc,i.snapshot_set_id LIMIT %s''',
         (HYPE_CONSUMER,HYPE_MEASUREMENT,HYPE_EVALUATION,
