@@ -142,14 +142,37 @@ def build_position(signal, fill, t, bal, variant):
     return Position(rule,p['occurrence_id'],fill,qty,qty,stop,take,trigger,lock,partial,
                     realized=-qty*fill*FEE,entry_at=t)
 
-def run(signals, cancels, all_bars, variant):
+def funding_rates(root, all_bars):
+    """Actual published hourly rates; traded minute-open is an oracle proxy."""
+    result = {}
+    for sym, bars in all_bars.items():
+        path = root / ('funding-' + sym + '.json')
+        rates = {}
+        for row in json.loads(path.read_text()):
+            stamp = row['time']
+            if type(stamp) is not int:
+                raise ValueError('INVALID_OR_DUPLICATE_FUNDING_RATE')
+            hour = stamp // 3600000 * 3600
+            rate = float(row['fundingRate'])
+            if (row['coin'] != sym or stamp % 3600000 >= 60000
+                    or not math.isfinite(rate) or hour in rates):
+                raise ValueError('INVALID_OR_DUPLICATE_FUNDING_RATE')
+            rates[hour] = rate
+        hours = range((min(bars)+3599)//3600*3600,max(bars)+1,3600)
+        if any(t not in rates or t not in bars for t in hours):
+            raise ValueError('FUNDING_OR_TIME_BOUND_PRICE_MISSING')
+        result[sym] = rates
+    return result
+
+
+def run(signals, cancels, all_bars, variant, *, rates=None):
     # Never let a second allocation in either XRP formula overlap a pending
     # order or live position in the same netted symbol.
     balance={rule:START_BALANCE for rule in RULES}
     stats={rule:dict(signals=0,submitted=0,filled=0,closed=0,partial=0,locks=0,
         blocked_lane=0,blocked_expiry=0,blocked_holiday=0,blocked_reversal=0,
         blocked_terms=0,canceled_pending=0,gaps=0,peak=START_BALANCE,drawdown=0.0,
-        fees_funding_notional_hours=0.0) for rule in RULES}
+        fees_funding_notional_hours=0.0,funding_usd=0.0) for rule in RULES}
     scheduled={}
     for signal in signals:
         p=signal['payload'];rule=p['rule_id'];symbol=p['symbol']
@@ -200,6 +223,12 @@ def run(signals, cancels, all_bars, variant):
                 pos=positions[symbol]
                 if t%3600==0:
                     pos.funding_notional_hours+=pos.remaining*o
+                    if rates is not None:
+                        # Positive published rate is a receipt for SHORT. Only
+                        # prior-minute exposure is assumed present at hour-end.
+                        payment = pos.remaining * o * rates[symbol][t]
+                        balance[pos.rule] += payment
+                        stats[pos.rule]['funding_usd'] += payment
                 for kind,pnl in pos.step(bar,t):
                     balance[pos.rule]+=pnl
                     stats[pos.rule]['partial']+=kind=='PARTIAL'
@@ -254,12 +283,15 @@ def run(signals, cancels, all_bars, variant):
         active=[(sym,pos) for sym,pos in positions.items() if pos.rule==rule]
         equity=balance[rule]+sum(pos.remaining*(pos.avg-last[sym])-pos.remaining*last[sym]*FEE for sym,pos in active)
         hours=stats[rule]['fees_funding_notional_hours']+sum(pos.funding_notional_hours for _,pos in active)
-        stats[rule].update(net_before_funding=round(equity-START_BALANCE,4),
-            realized_before_funding=round(balance[rule]-START_BALANCE,4),
+        stats[rule].update(net_before_funding=round(equity-START_BALANCE,4) if rates is None else None,
+            net_after_funding=round(equity-START_BALANCE,4) if rates is not None else None,
+            funding_usd=round(stats[rule]['funding_usd'],6),
+            realized_before_funding=round(balance[rule]-START_BALANCE,4) if rates is None else None,
+            realized_after_funding=round(balance[rule]-START_BALANCE,4) if rates is not None else None,
             estimated_open=len(active),pending=sum(s['payload']['rule_id']==rule for s in pending.values()),
             funding_notional_hours=round(hours,4),
-            sensitivity_minus_1bp_hour=round(equity-START_BALANCE-hours*.0001,4),
-            sensitivity_plus_1bp_hour=round(equity-START_BALANCE+hours*.0001,4),
+            sensitivity_minus_1bp_hour=round(equity-START_BALANCE-hours*.0001,4) if rates is None else None,
+            sensitivity_plus_1bp_hour=round(equity-START_BALANCE+hours*.0001,4) if rates is None else None,
             drawdown_pct=round(100*stats[rule]['drawdown'],4))
     return stats
 
@@ -284,8 +316,10 @@ def read_exports(root):
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('exports',type=Path)
+    parser.add_argument('--funding',action='store_true',help='Require actual complete hourly rate exports')
     args=parser.parse_args()
     sigs,cancels,bars=read_exports(args.exports)
-    print(json.dumps({v.name:run(sigs,cancels,bars,v) for v in VARIANTS},indent=2))
+    rates=funding_rates(args.exports,bars) if args.funding else None
+    print(json.dumps({v.name:run(sigs,cancels,bars,v,rates=rates) for v in VARIANTS},indent=2))
 
 if __name__=='__main__':main()

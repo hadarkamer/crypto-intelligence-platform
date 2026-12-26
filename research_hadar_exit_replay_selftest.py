@@ -2,8 +2,11 @@
 import json
 import unittest
 from dataclasses import asdict
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from datetime import datetime, timezone
 from research_hadar_exit_replay import (
-    Position, Variant, SOL, LI, R, build_position, confirmation_at, epoch, holiday
+    Position, Variant, SOL, LI, R, build_position, confirmation_at, epoch, holiday, funding_rates, run
 )
 
 
@@ -57,5 +60,36 @@ class ExitReplayTests(unittest.TestCase):
         sig['payload']['expires_at']='2026-12-24T00:03:00Z'
         self.assertIsNone(confirmation_at(sig,{t:bars[t]}))
 
+    def test_funding_export_is_complete_and_rejects_missing_duplicate_wrong_symbol(self):
+        with TemporaryDirectory() as path:
+            root=Path(path)
+            t=int(epoch('2026-12-24T00:00:00Z'))
+            bars={'SOL':{t:(100,100,100,100),t+3600:(100,100,100,100)}}
+            valid=[{'coin':'SOL','time':x*1000+7,'fundingRate':'0.001'} for x in (t,t+3600)]
+            file=root/'funding-SOL.json'
+            file.write_text(json.dumps(valid))
+            self.assertEqual(funding_rates(root,bars),{'SOL':{t:.001,t+3600:.001}})
+            for rows in (valid[:1],valid+[valid[0]],[{**valid[0],'coin':'XRP'},valid[1]]):
+                file.write_text(json.dumps(rows))
+                with self.assertRaises(ValueError):
+                    funding_rates(root,bars)
+
+    def test_short_funding_signed_once_on_carried_quantity_not_new_entry(self):
+        t=int(epoch('2026-12-24T00:00:00Z'))
+        stamp=lambda seconds:datetime.fromtimestamp(seconds,timezone.utc).isoformat()
+        signal={'delivered_at':stamp(t-10),'payload':dict(
+            rule_id=SOL, occurrence_id='signal', side='SHORT',symbol='SOL',
+            entry='100',stop='101',take_profit='98',expires_at=stamp(t+60),policy={})}
+        bars={'SOL':{x:(100,100,100,100) for x in range(t,t+3601,60)}}
+        baseline=run([signal],{},bars,Variant('baseline'))[SOL]
+        short=run([signal],{},bars,Variant('baseline'),rates={'SOL':{t:.01,t+3600:.001}})[SOL]
+        debit=run([signal],{},bars,Variant('baseline'),rates={'SOL':{t:.01,t+3600:-.001}})[SOL]
+        self.assertEqual(short['filled'],1)
+        self.assertEqual(short['funding_usd'],.5)
+        self.assertEqual(debit['funding_usd'],-.5)
+        self.assertAlmostEqual(short['net_after_funding']-baseline['net_before_funding'],.5)
+        self.assertAlmostEqual(debit['net_after_funding']-baseline['net_before_funding'],-.5)
+
 if __name__ == '__main__':
     unittest.main()
+
