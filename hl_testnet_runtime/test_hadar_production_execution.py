@@ -271,6 +271,102 @@ class ProductionPathTests(DeliveryPostgresFixture):
         self.settle(3)
         self.assertIn(sol['occurrence_id'], self.store.load()['trades'])
 
+    def test_sol_candidate_lock_through_signed_modify_restart_and_partial_fill(self):
+        # Alternative logic is injected ONLY in this test. No runtime activation.
+        from . import hadar_execution as execution, price_precision
+        signal = self.publish_next()
+        self.assertEqual(self.service.tick()['operation'], 'ENTRY')
+        self.venue.fill(100, '2')
+        self.settle(3)
+        cid = signal['occurrence_id']
+        original = self.store.load()['trades'][cid]
+        self.assertEqual(self.live_exits()['Stop Market']['limitPx'], original['prices']['stop'])
+        baseline = execution.HadarExecutionRuntime._conditional
+
+        def alternative(worker, trade, context, now):
+            value = baseline(worker, trade, context, now)
+            if trade['source']['family'] != 'sol_sff1361':
+                return value
+            filled = list(trade['entry_fills'].values())
+            average = sum(Decimal(f['quantity'])*Decimal(f['price']) for f in filled)/sum(
+                Decimal(f['quantity']) for f in filled)
+            previous = Decimal(trade['desired_stop'])
+            mark = Decimal(worker._mark(trade, context, now)['mark_price'])
+            if mark <= average*Decimal('.9875'):
+                level = Decimal(price_precision.round_price(str(average*Decimal('.9965')), trade['asset']['decimals']))
+                return str(min(previous, level))
+            return str(previous)
+
+        with patch.object(execution.HadarExecutionRuntime, '_conditional', alternative):
+            self.venue.mark = '98.75'
+            self.settle(3)
+            self.assertEqual(Decimal(self.live_exits()['Stop Market']['limitPx']), Decimal('99.65'))
+            self.assertEqual(self.live_exits()['Take Profit Limit']['limitPx'], original['prices']['take_profit'])
+            self.venue.mark = '99'
+            self.service = self.open_execution()
+            before=len(self.venue.sent)
+            self.settle(2)
+            self.assertEqual(len(self.venue.sent), before)
+            self.venue.fill(self.live_exits()['Take Profit Limit']['oid'], '1')
+            # The synthetic clock did not advance during the preceding test
+            # cycles. Model natural budget replenishment, never raise its cap.
+            self.venue.now_ms += 70_000
+            with self.journal._transaction() as conn:
+                conn.execute(f"UPDATE {TICKETS} SET admitted_at = admitted_at - interval '70 seconds'")
+            results=self.settle(5)
+            self.assertEqual(len(self.live_exits()), 2)
+            self.assertTrue(all(o['reduceOnly'] and o['sz']=='1' for o in self.live_exits().values()), (self.live_exits(),results))
+            self.assertEqual(Decimal(self.live_exits()['Stop Market']['limitPx']), Decimal('99.65'))
+        self.assertEqual(self.store.load()['trades'][cid]['prices'], original['prices'])
+
+    def _rehearse_li_cap(self, cap):
+        # Supply alternative effective target transiently at the existing
+        # lifecycle seam. The immutable source/initial prices are not edited.
+        from . import hadar_execution as execution, price_precision
+        signal = self.publish_next('xrp_liquidity_inverse', 'cap-rehearsal')
+        with patch.object(execution, '_hadar_entry_pause', return_value=False):
+            self.assertEqual(self.service.tick()['operation'], 'ENTRY')
+        self.venue.fill(100, '2')
+        cid = signal['occurrence_id']
+        baseline = execution.HadarExecutionRuntime._maintain_candidate
+
+        def alternative(worker, state, context, now):
+            trade=state['trades'][cid]
+            prices=trade['prices']
+            filled=list(trade['entry_fills'].values())
+            if not filled:
+                return baseline(worker,state,context,now)
+            average=sum(Decimal(f['quantity'])*Decimal(f['price']) for f in filled)/sum(
+                Decimal(f['quantity']) for f in filled)
+            target=max(Decimal(prices['take_profit']), average*(1-cap))
+            trade['prices']={**prices,'take_profit':price_precision.round_price(str(target),trade['asset']['decimals'])}
+            try:
+                return baseline(worker,state,context,now)
+            finally:
+                trade['prices']=prices
+
+        with patch.object(execution.HadarExecutionRuntime, '_maintain_candidate', alternative):
+            self.settle(3)
+            trade=self.store.load()['trades'][cid]
+            original=deepcopy(trade['prices'])
+            expected=Decimal(price_precision.round_price(str(max(Decimal(original['take_profit']),
+                Decimal(original['entry'])*(1-cap))),trade['asset']['decimals']))
+            self.assertEqual(Decimal(self.live_exits()['Take Profit Limit']['limitPx']),expected)
+            self.assertEqual(self.live_exits()['Stop Market']['limitPx'], original['stop'])
+            self.service=self.open_execution()
+            self.venue.fill(self.live_exits()['Take Profit Limit']['oid'], '1')
+            self.settle(5)
+            self.assertEqual(len(self.live_exits()),2)
+            self.assertTrue(all(o['reduceOnly'] and o['sz']=='1' for o in self.live_exits().values()))
+            self.assertEqual(Decimal(self.live_exits()['Take Profit Limit']['limitPx']),expected)
+            self.assertEqual(self.store.load()['trades'][cid]['prices'],original)
+
+    def test_li_candidate_cap_0_8_through_signed_protection(self):
+        self._rehearse_li_cap(Decimal('.008'))
+
+    def test_li_candidate_cap_1_25_through_signed_protection(self):
+        self._rehearse_li_cap(Decimal('.0125'))
+
     def test_partial_candidate_cannot_pass_current_exact_quantity_signature_gate(self):
         from . import hadar_execution as execution, hadar_dispatch as dispatch
         from . import filled_quantity_dispatch as wire
