@@ -236,6 +236,66 @@ class ProductionPathTests(DeliveryPostgresFixture):
         self.venue.now_ms = deadline - 4_448
         return signal, deadline
 
+    def test_xrp_pause_preserves_existing_reducing_orders_and_independent_sol(self):
+        from . import hadar_execution as execution
+        signal = self.publish_next('xrp_liquidity_inverse', 'historical-open')
+        # Only seed a pre-pause entry. All later cycles use the real pause.
+        with patch.object(execution, '_hadar_entry_pause', return_value=False):
+            self.assertEqual(self.service.tick()['operation'], 'ENTRY')
+        self.venue.fill(100, '2')
+        self.settle(3)
+        self.assertEqual(len(self.live_exits()), 2)
+        self.assertTrue(all(o['reduceOnly'] and o['sz']=='2' for o in self.live_exits().values()))
+        with self.journal._transaction() as conn:
+            conn.execute(f"UPDATE {TICKETS} SET admitted_at = admitted_at - interval '70 seconds'")
+        for family in ('xrp_liquidity_inverse', 'r2732'):
+            msg = (self.short(family, 'paused-new') if family != 'r2732' else
+                   formula_alert('r2732', approved_ms=SOURCE_TIME+60_000))
+            self.publish(msg)
+            self.assertEqual(self.http.tick()['delivered'], 1)
+            self.settle(2)
+            state = self.store.load()
+            self.assertNotIn(msg['occurrence_id'], state['trades'])
+            self.assertEqual(state['entry_blocked'][msg['occurrence_id']], execution.HADAR_XRP_PAUSE_REASON)
+        # A historical reducing fill resizes the other order under the pause.
+        take_oid = self.live_exits()['Take Profit Limit']['oid']
+        self.venue.fill(take_oid, '1')
+        self.settle(5)
+        self.assertEqual(len(self.live_exits()), 2)
+        self.assertTrue(all(o['reduceOnly'] and o['sz']=='1' for o in self.live_exits().values()))
+        self.assertEqual(sum(not a['action']['orders'][0]['r'] for a in self.venue.sent if a['action']['type']=='order'), 1)
+        # A second coin stays eligible, using a new nonexpired source occurrence.
+        with self.journal._transaction() as conn:
+            conn.execute(f"UPDATE {TICKETS} SET admitted_at = admitted_at - interval '70 seconds'")
+        sol = self.publish_next('sol_sff1361', 'sol-after-pause')
+        self.settle(3)
+        self.assertIn(sol['occurrence_id'], self.store.load()['trades'])
+
+    def test_partial_candidate_cannot_pass_current_exact_quantity_signature_gate(self):
+        from . import hadar_execution as execution, hadar_dispatch as dispatch
+        from . import filled_quantity_dispatch as wire
+        signal = formula_alert('r2732', approved_ms=SOURCE_TIME + 60_000)
+        self.venue.margin = '200'
+        self.publish(signal)
+        self.assertEqual(self.http.tick()['delivered'], 1)
+        with patch.object(execution, '_hadar_entry_pause', return_value=False):
+            self.assertEqual(self.service.tick()['operation'], 'ENTRY')
+        self.venue.fill(100, '2')
+        self.settle(3)
+        state = self.store.load()
+        cid = signal['occurrence_id']
+        original = next(r for r in state['requests'].values()
+                        if r['proposal']['card_id']==cid and r['proposal']['leg']=='TAKE_PROFIT')
+        self.assertEqual(wire.requested_order(dispatch._action(state, original, ADDRESS, self.venue.now()))['s'], '2')
+        candidate = deepcopy(original)
+        candidate['proposal']['operation']='PARTIAL_TAKE'
+        order = wire.requested_order(candidate['proposal']['action'])
+        order['s']='1'
+        order['t']={'limit':{'tif':'Ioc'}}
+        with self.assertRaisesRegex(dispatch.HadarDispatchError,'HADAR_EXACT_OWNED_PROTECTION_QUANTITY_REQUIRED'):
+            dispatch._action(state, candidate, ADDRESS, self.venue.now())
+        self.assertEqual(len(self.live_exits()), 2)
+
     def test_hype_enters_once_after_slow_final_read_within_original_window(self):
         signal, deadline = self.late_hype_signal('slow-final-read')
         collect = self.service.worker.venue.collect
@@ -408,7 +468,10 @@ class ProductionPathTests(DeliveryPostgresFixture):
         self.assertEqual(self.venue.book[self.venue.first_oid]['status'], 'open')
         return signal
 
-    def test_xrp_pending_order_cancels_when_original_price_condition_is_met(self):
+    # Rehearse pre-pause admission to retain existing lifecycle regressions.
+    # The test above exercises unpatched current pause and historical exits.
+    @patch("hl_testnet_runtime.hadar_execution._hadar_entry_pause", return_value=False)
+    def test_xrp_pending_order_cancels_when_original_price_condition_is_met(self, _rehearse_pre_pause):
         signal = self.accept_xrp_incident_order()
         self.venue.mark = signal['policy']['cancel_before_fill_price']
         self.assertEqual(self.service.tick()['operation'], 'CANCEL')
@@ -417,7 +480,8 @@ class ProductionPathTests(DeliveryPostgresFixture):
         self.assertEqual(self.venue.book[self.venue.first_oid]['status'], 'canceled')
         self.assertEqual(len(self.venue.sent), 2)
 
-    def test_xrp_pending_order_cancels_at_its_own_deadline(self):
+    @patch("hl_testnet_runtime.hadar_execution._hadar_entry_pause", return_value=False)
+    def test_xrp_pending_order_cancels_at_its_own_deadline(self, _rehearse_pre_pause):
         signal = self.accept_xrp_incident_order()
         self.venue.now_ms = contract.pending_entry_deadline(signal) - 1
         self.assertEqual(self.service.tick()['status'], 'OBSERVED_NO_ACTION')
@@ -576,7 +640,8 @@ class ProductionPathTests(DeliveryPostgresFixture):
             entry = saved['requests'][trade['entry_request']]
             self.assertLess(entry['attempt_at_ms'], contract.moment_ms(signal['expires_at']))
 
-    def test_opposite_xrp_signals_share_one_market_in_hadar(self):
+    @patch("hl_testnet_runtime.hadar_execution._hadar_entry_pause", return_value=False)
+    def test_opposite_xrp_signals_share_one_market_in_hadar(self, _rehearse_pre_pause):
         self.rehearse_long_roster()
         long = self.long_signal('XRP')
         self.assertEqual(self.deliver_direct(long)['status'], 'RECORDED')
@@ -638,7 +703,8 @@ class ProductionPathTests(DeliveryPostgresFixture):
             cloid=trade['orders']['100']['cloid'], fills=sorted(trade['entry_fills']),
             protections={label: {'oid': row['oid'], 'quantity': row['sz']} for label,row in self.live_exits().items()})))
 
-    def test_manual_coin_and_changed_position_are_quarantined(self):
+    @patch("hl_testnet_runtime.hadar_execution._hadar_entry_pause", return_value=False)
+    def test_manual_coin_and_changed_position_are_quarantined(self, _rehearse_pre_pause):
         self.venue.add_order(98, dict(a=1, b=True, r=False, p='98', s='1', t={'limit': {'tif': 'Gtc'}}))
         sol = self.publish_next()
         xrp = self.publish_next('xrp_liquidity_inverse', 'independent')
@@ -657,7 +723,8 @@ class ProductionPathTests(DeliveryPostgresFixture):
         self.assertEqual(self.store.load()['simulation_market_blocks'][_lane(ADDRESS, 'XRP')],
                          'MANUAL_OR_UNATTRIBUTED_MARKET_ACTIVITY')
 
-    def test_manual_xrp_close_releases_new_signal_after_two_fresh_observations(self):
+    @patch("hl_testnet_runtime.hadar_execution._hadar_entry_pause", return_value=False)
+    def test_manual_xrp_close_releases_new_signal_after_two_fresh_observations(self, _rehearse_pre_pause):
         signal = formula_alert('r2732', approved_ms=SOURCE_TIME + 60_000)
         terms = r2732_message(entry=.76734, decision_ms=SOURCE_TIME)
         signal.update({k: terms[k] for k in ('entry', 'stop', 'take_profit', 'policy')})
@@ -748,7 +815,8 @@ class ProductionPathTests(DeliveryPostgresFixture):
         self.settle(2)
         self.assertEqual(len(self.venue.sent), sent+1)
 
-    def test_partial_manual_close_stays_open_and_does_not_block_sol(self):
+    @patch("hl_testnet_runtime.hadar_execution._hadar_entry_pause", return_value=False)
+    def test_partial_manual_close_stays_open_and_does_not_block_sol(self, _rehearse_pre_pause):
         signal = self.publish_next('xrp_liquidity_inverse', 'open-xrp')
         self.assertEqual(self.service.tick()['operation'], 'ENTRY')
         self.venue.fill(100, '2')
@@ -852,7 +920,8 @@ class ProductionPathTests(DeliveryPostgresFixture):
         self.assertEqual(rejected[0]['proposal']['card_id'], signal['occurrence_id'])
         self.assertEqual(len(self.venue.sent), 4)
 
-    def test_simultaneous_xrp_uses_existing_priority_and_one_entry(self):
+    @patch("hl_testnet_runtime.hadar_execution._hadar_entry_pause", return_value=False)
+    def test_simultaneous_xrp_uses_existing_priority_and_one_entry(self, _rehearse_pre_pause):
         first = formula_alert('r2732', approved_ms=SOURCE_TIME + 60_000)
         self.publish(first)
         self.assertEqual(self.http.tick()['delivered'], 1)
@@ -878,7 +947,8 @@ class ProductionPathTests(DeliveryPostgresFixture):
         self.assertFalse(state['requests'])
         self.assertFalse(self.venue.sent)
 
-    def test_reconciliation_commits_before_independent_new_entry_reads(self):
+    @patch("hl_testnet_runtime.hadar_execution._hadar_entry_pause", return_value=False)
+    def test_reconciliation_commits_before_independent_new_entry_reads(self, _rehearse_pre_pause):
         signal = self.publish_next()
         self.venue.lose_reply = True
         self.assertEqual(self.service.tick()['status'], 'OUTCOME_UNKNOWN_RECONCILIATION_REQUIRED')
@@ -892,7 +962,8 @@ class ProductionPathTests(DeliveryPostgresFixture):
         self.assertEqual(result.get('operation'), 'ENTRY', (result, Budget(self.journal).capacity()))
         self.assertEqual(len(self.venue.sent), 2)
 
-    def test_r2732_profit_lock_uses_closed_producer_candle(self):
+    @patch("hl_testnet_runtime.hadar_execution._hadar_entry_pause", return_value=False)
+    def test_r2732_profit_lock_uses_closed_producer_candle(self, _rehearse_pre_pause):
         signal = formula_alert('r2732', approved_ms=SOURCE_TIME + 60_000)
         self.venue.margin = '200'
         self.publish(signal)

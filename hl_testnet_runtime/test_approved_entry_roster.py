@@ -22,7 +22,8 @@ class RosterContract:
     real_pg=False
 
     def test_only_implemented_approved_identities_enter(self):
-        withdrawn=[sol_g65_message(reference=100,decision_ms=ARM-60000)]
+        withdrawn=[sol_g65_message(reference=100,decision_ms=ARM-60000),
+                   hype_row71205_message(entry=100,decision_ms=ARM-60000,as_of_ms=ARM+10000)]
         withdrawn += [alert(symbol=symbol,side=side,approved_ms=ARM,cycle='withdrawn-'+symbol)
                       for symbol,side in [('SOL','SHORT'),('HYPE','LONG'),('ETH','LONG')]]
         for spec in REPORT_FORMULAS:
@@ -30,8 +31,10 @@ class RosterContract:
         for msg in withdrawn:
             self.worker.receive([msg]);self.cycle()
         self.assertFalse(self.venue.requests);self.assertFalse(self.store.load()['trades'])
-        for factory in (r2732_message,hype_row71205_message):
-            msg=factory(entry=2.3 if factory==r2732_message else 100,decision_ms=ARM-60000)
+        from .test_hype_watch_execution import hype_alert, HypeWatchContract
+        HypeWatchContract.authorize_fixture(self)
+        for msg in (r2732_message(entry=2.3,decision_ms=ARM-60000),
+                    hype_alert(reference=ARM,approved=ARM+1000)):
             self.worker.receive([msg]);self.cycle()
             for _ in range(3):self.cycle(False)
             self.assertIn(msg['occurrence_id'],self.store.load()['trades'])

@@ -223,12 +223,13 @@ class RuntimeTests(unittest.TestCase):
         self.venue.fill(self.venue.oid('STOP'),str(qty));self.worker.run_once();self.worker.run_once();self.worker.run_once()
         self.assertEqual(self.store.load()['trades'][msg['occurrence_id']]['phase'],'CLOSED')
 
-    def test_eight_approved_formulas_reach_observed_initial_protection(self):
+    def test_eight_rehearsal_formulas_reach_observed_initial_protection(self):
+        from .test_hype_watch_execution import hype_alert
         formulas=[]
         for spec in REPORT_FORMULAS:
             formulas.append(report_plan(spec,(spec[2]+spec[3])/2))
         formulas.extend([r2732_message(entry=2.3,decision_ms=ARM-60000),
-            hype_row71205_message(entry=100,decision_ms=ARM-60000),sol_g65_message(reference=100,decision_ms=ARM-60000)])
+            hype_alert(reference=ARM,approved=ARM+1000),sol_g65_message(reference=100,decision_ms=ARM-60000)])
         for i,msg in enumerate(formulas):
             with self.subTest(rule=msg['rule_id']):
                 venue=SoftwareExchange(CREATED if msg['family']=='maxpain' else ARM+10000)
@@ -243,6 +244,41 @@ class RuntimeTests(unittest.TestCase):
                 worker.run_once();worker.run_once();worker.run_once()
                 self.assertEqual(store.load()['trades'][msg['occurrence_id']]['phase'],'OPEN')
                 self.assertEqual({o['leg'] for o in venue.orders.values()},{'ENTRY','STOP','TAKE_PROFIT'})
+
+    def test_retired_hype_row71205_records_but_never_enters(self):
+        decision=(T//1800000+1)*1800000
+        self.venue.t=decision+70000
+        msg=hype_row71205_message(entry=100,decision_ms=decision,as_of_ms=self.venue.t)
+        self.worker.receive([msg])
+        self.worker.run_once()
+        self.restart()
+        self.worker.run_once()
+        state=self.store.load()
+        self.assertEqual(state['sources'][msg['occurrence_id']]['entry_permission'],'RETIRED')
+        self.assertEqual(state['sources'][msg['occurrence_id']]['terminal_reason'],'FORMULA_NEW_ENTRIES_SUSPENDED')
+        self.assertFalse(state['trades'])
+        self.assertFalse(self.venue.requests)
+
+    def test_retired_hype_row71205_preexisting_fill_keeps_protection(self):
+        import approved_alert_contract as approved
+        decision=(T//1800000+1)*1800000
+        self.venue.t=decision+70000
+        msg=hype_row71205_message(entry=100,decision_ms=decision,as_of_ms=self.venue.t)
+        # Model a historical admission before the explicit retirement; no
+        # policy bypass is present once the persisted order exists.
+        with patch.object(approved,'entry_retirement_required',return_value=False):
+            self.worker.receive([msg])
+            self.assertEqual(self.worker.run_once()['operation'],'ENTRY')
+        self.restart()
+        self.protect()
+        trade=self.store.load()['trades'][msg['occurrence_id']]
+        self.assertEqual(trade['phase'],'OPEN')
+        self.assertEqual(self.store.load()['sources'][msg['occurrence_id']]['entry_permission'],'RETIRED')
+        for leg in ('STOP','TAKE_PROFIT'):
+            order=self.venue.orders[self.venue.oid(leg)]['view']['wire_order']
+            self.assertTrue(order['r'])
+            self.assertEqual(Decimal(order['s']),runtime._remaining(trade))
+        self.assertEqual(sum(r['proposal']['operation']=='ENTRY' for r in self.venue.requests),1)
 
     def test_r2732_closed_minute_lock_runs_through_owned_modify_and_restart(self):
         msg,_=self.start();self.protect();self.venue.t=T+60000
